@@ -63,7 +63,14 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 .searchrow input:focus { outline: none; box-shadow: 0 0 0 2px var(--fg); }
 .searchrow .btn { height: 44px; padding: 0 18px; font-size: 15px; }
 .toolbar { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.toolbar .status { color: var(--fg-2); font-size: 13px; margin-right: auto; min-width: 120px; }
+.toolbar .status { color: var(--fg-2); font-size: 13px; min-width: 120px; }
+.toolbar-gap { flex: 1 1 auto; }
+.bar-div { width: 1px; height: 18px; background: var(--line-2); margin: 0 4px; flex: 0 0 1px; align-self: center; }
+.btn.quiet { border-color: transparent; color: var(--fg-2); padding-left: 6px; padding-right: 6px; }
+.btn.quiet:hover { color: var(--fg); }
+.brand { align-items: center; }
+.brand .right { gap: 8px; }
+.searchrow .btn.primary + .btn { padding: 0 14px; }
 .toolbar .status b { color: var(--fg); font-weight: 600; }
 
 /* Filters */
@@ -225,7 +232,15 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 
 @media (max-width: 800px) {
   .top { padding: 10px 12px 8px; }
-  .brand .right { display: none; }
+  /* the workspace links drop to their own line under the wordmark */
+  .brand .right { flex: 1 0 100%; order: 3; margin-left: 0; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .brand .right::-webkit-scrollbar { display: none; }
+  .brand .right .btn { flex: 0 0 auto; }
+  .brand .right .about-link { margin-left: auto; }
+  .brand .right .bar-div, .toolbar .bar-div, .toolbar-gap { display: none; }
+  .toolbar .sources-link { order: 5; margin-left: auto; }
+  .toolbar .btn { padding-left: 8px; padding-right: 8px; }
+  .toolbar .seg button { padding: 0 8px; }
   .brand .sub { display: none; }
   .searchrow input { height: 40px; font-size: 16px; }
   .searchrow .btn { height: 40px; padding: 0 12px; }
@@ -358,9 +373,9 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 .mask-dock .controls-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
 
 .about-link { flex: 0 0 auto; }
-/* the wordmark keeps its own line to itself; About lives in the toolbar row below */
+/* the wordmark and tabs share the first line; the workspace links wrap to the next */
 @media (max-width: 800px) {
-  .brand { flex-wrap: nowrap; gap: 8px; }
+  .brand { flex-wrap: wrap; gap: 8px; }
   .brand h1 { flex: 0 1 auto; min-width: 0; font-size: 13px; letter-spacing: 0.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .brand .tools { flex: 0 0 auto; }
 }

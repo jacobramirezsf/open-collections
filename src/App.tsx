@@ -426,9 +426,35 @@ export default function App() {
             <button className={tool === 'museums' ? 'active' : ''} onClick={() => switchTool('museums')}>Museums</button>
             <button className={tool === 'patents' ? 'active' : ''} onClick={() => switchTool('patents')}>Patents</button>
           </nav>
-          <div className="right">
-            <span className="faint">{tool === 'patents' ? 'Google Patents · live' : status ? `${status.total.toLocaleString()} objects · ${status.sources.length} sources` : ''}</span>
-          </div>
+          {/* places to go, and who you are: kept apart from the controls that act on the results */}
+          <nav className="right" aria-label="Workspace">
+            <button className="btn" onClick={() => setPanel('boards')}>Boards{boards.length > 1 ? ` (${boards.length})` : ''}</button>
+            <button
+              className="btn"
+              onClick={() => {
+                const d = openNewCanvas()
+                location.hash = `#/canvas/${d.id}`
+                setView({ kind: 'canvas', id: d.id })
+              }}
+            >
+              Canvas
+            </button>
+            <button
+              className="btn"
+              title="Edit or vectorize your own images"
+              onClick={() => {
+                location.hash = '#/studio'
+                setView({ kind: 'studio', mode: 'hub' })
+              }}
+            >
+              Studio
+            </button>
+            <span className="bar-div" />
+            <button className="btn quiet about-link" onClick={() => setIntro(true)}>About</button>
+            <button className={'btn' + (auth.user ? ' active' : '')} onClick={() => setPanel('account')} title={auth.user ? `Signed in as ${auth.user}` : 'Sign in to sync boards'}>
+              {auth.user ? `@${auth.user}` : 'Sign in'}
+            </button>
+          </nav>
         </div>
         <form
           className="searchrow"
@@ -439,47 +465,26 @@ export default function App() {
         >
           <input type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder={tool === 'patents' ? 'Search patent drawings: goggles, sewing machine, roller skate…' : 'Search chairs, helmets, posters, embroidery, spacecraft…'} autoFocus={!initial.query.q} aria-label="Search" />
           <button className="btn primary" type="submit">Search</button>
+          <button className={'btn' + (showFilters ? ' active' : '')} type="button" onClick={() => setShowFilters((v) => !v)}>Filters</button>
         </form>
+        {/* about the results: what came back and from where on the left, how to view them on the right */}
         <div className="toolbar">
           <div className="status">{statusText()}</div>
+          {tool === 'museums' && (
+            <button className="btn quiet sources-link" onClick={() => setPanel('sources')} title="Which collections are answering, and how many objects each holds">
+              <span className="statusrow" style={{ padding: 0, border: 0, gap: 6 }}><span className={'dot' + (health === 'down' ? ' off' : '')} />{status ? `${status.sources.length} sources` : 'Sources'}</span>
+            </button>
+          )}
+          <span className="toolbar-gap" />
+          <button className={'btn' + (selectMode ? ' active' : '')} onClick={() => { setSelectMode((v) => !v); if (selectMode) setSelected(new Set()) }}>Select</button>
+          <span className="bar-div" />
+          <span className="faint hide-mobile" style={{ fontSize: 12 }}>Per page</span>
           <div className="seg" title="Results per page">
             {(tool === 'patents' ? [50, 100] : [100, 250, 500]).map((n) => (
               <button key={n} className={query.limit === n ? 'active' : ''} onClick={() => apply({ limit: n })}>{n}</button>
             ))}
           </div>
-          <button className={'btn' + (showFilters ? ' active' : '')} onClick={() => setShowFilters((v) => !v)}>Filters</button>
-          <button className="btn" onClick={() => setPanel('boards')}>Boards{boards.length > 1 ? ` (${boards.length})` : ''}</button>
-          <button
-            className="btn"
-            onClick={() => {
-              const d = openNewCanvas()
-              location.hash = `#/canvas/${d.id}`
-              setView({ kind: 'canvas', id: d.id })
-            }}
-          >
-            Canvas
-          </button>
-          <button
-            className="btn"
-            title="Edit or vectorize your own images"
-            onClick={() => {
-              location.hash = '#/studio'
-              setView({ kind: 'studio', mode: 'hub' })
-            }}
-          >
-            Studio
-          </button>
-          <button className="btn about-link" onClick={() => setIntro(true)}>About</button>
-          <button className={'btn' + (auth.user ? ' active' : '')} onClick={() => setPanel('account')} title={auth.user ? `Signed in as ${auth.user}` : 'Sign in to sync boards'}>
-            {auth.user ? `@${auth.user}` : 'Sign in'}
-          </button>
-          <button className={'btn' + (selectMode ? ' active' : '')} onClick={() => { setSelectMode((v) => !v); if (selectMode) setSelected(new Set()) }}>Select</button>
           <button className="btn" onClick={() => { setDense((v) => { localStorage.setItem('oc:dense', v ? '0' : '1'); return !v }) }}>{dense ? 'Comfortable' : 'Dense grid'}</button>
-          {tool === 'museums' && (
-            <button className="btn" onClick={() => setPanel('sources')} title="Source status">
-              <span className="statusrow" style={{ padding: 0, border: 0, gap: 6 }}><span className={'dot' + (health === 'down' ? ' off' : '')} />Sources</span>
-            </button>
-          )}
         </div>
         <div className="statusline hide-desktop">{statusText()}</div>
         {showFilters && tool === 'museums' && (
