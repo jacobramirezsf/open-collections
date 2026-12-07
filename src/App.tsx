@@ -487,7 +487,14 @@ export default function App() {
           </div>
           <button className="btn" onClick={() => { setDense((v) => { localStorage.setItem('oc:dense', v ? '0' : '1'); return !v }) }}>{dense ? 'Comfortable' : 'Dense grid'}</button>
         </div>
-        <div className="statusline hide-desktop">{statusText()}</div>
+        <div className="statusline hide-desktop">
+          <span className="statusline-text">{statusText()}</span>
+          {tool === 'museums' && (
+            <button className="btn quiet small" onClick={() => setPanel('sources')}>
+              <span className="statusrow" style={{ padding: 0, border: 0, gap: 6 }}><span className={'dot' + (health === 'down' ? ' off' : '')} />{status ? `${status.sources.length} sources` : 'Sources'}</span>
+            </button>
+          )}
+        </div>
         {showFilters && tool === 'museums' && (
           <Filters
             draft={draft}

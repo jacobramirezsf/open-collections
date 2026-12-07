@@ -237,7 +237,7 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
   .brand .right .btn { flex: 0 0 auto; }
   .brand .right .about-link { margin-left: auto; }
   .brand .right .bar-div, .toolbar .bar-div, .toolbar-gap { display: none; }
-  .toolbar .sources-link { order: 5; margin-left: auto; }
+  .toolbar .sources-link { display: none; } /* on phones it sits on the status line instead */
   .toolbar .btn { padding-left: 8px; padding-right: 8px; }
   .toolbar .seg button { padding: 0 8px; }
   .brand .sub { display: none; }
@@ -247,8 +247,10 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
   .toolbar::-webkit-scrollbar { display: none; }
   .toolbar .btn, .toolbar .seg { flex: 0 0 auto; }
   .toolbar .status { width: 100%; order: 10; margin-right: 0; font-size: 12px; display: none; }
-  .hide-desktop.statusline { display: block; }
-  .top .statusline { display: block; color: var(--fg-2); font-size: 12px; margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hide-desktop.statusline { display: flex; }
+  .top .statusline { display: flex; align-items: center; gap: 8px; color: var(--fg-2); font-size: 12px; margin-top: 4px; }
+  .top .statusline-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .top .statusline .btn { flex: 0 0 auto; }
   .batchbar { flex-wrap: nowrap; overflow-x: auto; max-width: calc(100vw - 16px); justify-content: flex-start; scrollbar-width: none; overscroll-behavior-x: contain; }
   /* board picker becomes a bottom sheet */
   .pop { top: auto !important; left: 0 !important; right: 0; bottom: 0; width: 100vw; border-radius: 12px 12px 0 0; border-left: none; border-right: none; border-bottom: none; padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); box-shadow: 0 -10px 40px rgba(0,0,0,0.25); }
