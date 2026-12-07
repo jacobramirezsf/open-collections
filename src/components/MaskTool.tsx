@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 const WORK_MAX = 2200
+const LOUPE = 128 // px across: the magnifier shown above a finger while it paints
 const UNDO_CAP = 15
 
 interface Props {
@@ -111,6 +112,10 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
 
   const basePixels = useRef<ImageData | null>(null) // read once, on the first wand tap
   const wandDown = useRef<null | { id: number; x: number; y: number }>(null)
+  // the last wand tap, kept so the tolerance slider can redo it in place instead of stacking taps
+  const lastWand = useRef<null | { x: number; y: number; before: HTMLCanvasElement; mode: 'erase' | 'restore' }>(null)
+  const loupeRef = useRef<HTMLCanvasElement>(null)
+  const loupeAt = useRef<null | { cx: number; cy: number }>(null) // finger position while the loupe is up
 
   const [mode, setMode] = useState<'erase' | 'restore'>('erase')
   const [tool, setTool] = useState<'brush' | 'wand'>('brush')
@@ -121,6 +126,11 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const [histLen, setHistLen] = useState({ u: 0, r: 0 })
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null)
   const [workWidth, setWorkWidth] = useState(0) // the size the brush actually paints at
+  const [loupePos, setLoupePos] = useState<{ left: number; top: number } | null>(null)
+  const [wandLive, setWandLive] = useState(false) // a wand tap the slider can still adjust
+  // read by the draw loop, which outlives any one render
+  const live = useRef({ mode, tool, size })
+  live.current = { mode, tool, size }
 
   // ---- setup ----
   useEffect(() => {
@@ -170,9 +180,79 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
       ctx.drawImage(base, 0, 0)
       ctx.globalCompositeOperation = 'destination-in'
       ctx.drawImage(mask, 0, 0)
+      if (live.current.mode === 'restore') {
+        // a faint ghost of what was removed, so you can see what there is to bring back
+        ctx.globalCompositeOperation = 'destination-over'
+        ctx.globalAlpha = 0.3
+        ctx.drawImage(base, 0, 0)
+        ctx.globalAlpha = 1
+      }
       ctx.globalCompositeOperation = 'source-over'
+      drawLoupe()
     })
   }, [])
+  useEffect(() => {
+    compose()
+  }, [mode, compose])
+
+  // ---- loupe: on touch the finger hides the very spot being edited, so show it enlarged nearby ----
+  const drawLoupe = () => {
+    const at = loupeAt.current
+    const c = loupeRef.current
+    const v = viewRef.current
+    const stage = stageRef.current
+    if (!at || !c || !v || !stage) return
+    const dpr = Math.min(3, window.devicePixelRatio || 1)
+    if (c.width !== LOUPE * dpr) c.width = c.height = LOUPE * dpr
+    const r = stage.getBoundingClientRect()
+    const { z, tx, ty } = tf.current
+    const px = (at.cx - r.left - tx) / z
+    const py = (at.cy - r.top - ty) / z
+    const { tool, size } = live.current
+    // enough magnification to see the edge, but never so much that the brush outgrows the glass
+    const mag = tool === 'brush' ? Math.max(1.25, Math.min(3, (LOUPE * 0.7) / size)) : 2.5
+    const k = z * mag * dpr
+    const ctx = c.getContext('2d')!
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, c.width, c.height)
+    ctx.setTransform(k, 0, 0, k, c.width / 2 - px * k, c.height / 2 - py * k)
+    ctx.imageSmoothingEnabled = z * mag < 3
+    ctx.drawImage(v, 0, 0)
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const mid = LOUPE / 2
+    const mark = (color: string, width: number) => {
+      ctx.strokeStyle = color
+      ctx.lineWidth = width
+      ctx.beginPath()
+      if (tool === 'brush') {
+        ctx.arc(mid, mid, (size * mag) / 2, 0, Math.PI * 2)
+      } else {
+        ctx.moveTo(mid - 9, mid); ctx.lineTo(mid - 3, mid); ctx.moveTo(mid + 3, mid); ctx.lineTo(mid + 9, mid)
+        ctx.moveTo(mid, mid - 9); ctx.lineTo(mid, mid - 3); ctx.moveTo(mid, mid + 3); ctx.lineTo(mid, mid + 9)
+      }
+      ctx.stroke()
+    }
+    mark('rgba(255,255,255,0.9)', 3.5)
+    mark('rgba(20,20,20,0.9)', 1.5)
+  }
+
+  // above the finger; beside it when the finger is too near the top for that
+  const showLoupe = (cx: number, cy: number) => {
+    const r = stageRef.current!.getBoundingClientRect()
+    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
+    let left = clamp(cx - LOUPE / 2, r.left + 8, r.right - LOUPE - 8)
+    let top = cy - LOUPE - 56
+    if (top < r.top + 8) {
+      top = clamp(cy - LOUPE / 2, r.top + 8, r.bottom - LOUPE - 8)
+      left = cx > r.left + r.width / 2 ? cx - LOUPE - 64 : cx + 64
+    }
+    loupeAt.current = { cx, cy }
+    setLoupePos({ left, top })
+  }
+  const hideLoupe = () => {
+    loupeAt.current = null
+    setLoupePos(null)
+  }
 
   // ---- history ----
   const pushUndo = useCallback((snapshot: HTMLCanvasElement) => {
@@ -195,9 +275,15 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     compose()
   }, [compose])
 
+  const forgetWand = () => {
+    lastWand.current = null
+    setWandLive(false)
+  }
+
   const undo = useCallback(async () => {
     const b = undoStack.current.pop()
     if (!b) return
+    forgetWand()
     const cur: Blob | null = await new Promise((r) => maskRef.current!.toBlob(r, 'image/png'))
     if (cur) redoStack.current.push(cur)
     await restoreBlob(b)
@@ -207,6 +293,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const redo = useCallback(async () => {
     const b = redoStack.current.pop()
     if (!b) return
+    forgetWand()
     const cur: Blob | null = await new Promise((r) => maskRef.current!.toBlob(r, 'image/png'))
     if (cur) undoStack.current.push(cur)
     await restoreBlob(b)
@@ -253,21 +340,47 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   }, [size, stamp, compose])
 
   // ---- magic wand ----
+  // Redraws the mask as it was before the tap, then takes the selection out of it (or puts it
+  // back), so the same tap can be redone at another tolerance.
+  const applyWand = (w: NonNullable<typeof lastWand.current>) => {
+    const base = baseRef.current
+    const mask = maskRef.current
+    if (!base || !mask) return
+    if (!basePixels.current) basePixels.current = base.getContext('2d')!.getImageData(0, 0, base.width, base.height)
+    const sel = wandSelect(basePixels.current, w.x, w.y, tolerance, contiguous)
+    if (!sel) return
+    const mc = mask.getContext('2d')!
+    mc.clearRect(0, 0, mask.width, mask.height)
+    mc.drawImage(w.before, 0, 0)
+    mc.globalCompositeOperation = w.mode === 'erase' ? 'destination-out' : 'source-over'
+    mc.drawImage(sel, 0, 0)
+    mc.globalCompositeOperation = 'source-over'
+    compose()
+  }
+
   const wandAt = (cx: number, cy: number) => {
     const base = baseRef.current
     const mask = maskRef.current
     if (!base || !mask) return
     const p = toImage(cx, cy)
-    if (!basePixels.current) basePixels.current = base.getContext('2d')!.getImageData(0, 0, base.width, base.height)
-    const sel = wandSelect(basePixels.current, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous)
-    if (!sel) return
-    pushUndo(cloneCanvas(mask))
-    const mc = mask.getContext('2d')!
-    mc.globalCompositeOperation = mode === 'erase' ? 'destination-out' : 'source-over'
-    mc.drawImage(sel, 0, 0)
-    mc.globalCompositeOperation = 'source-over'
-    compose()
+    const x = Math.floor(p.x)
+    const y = Math.floor(p.y)
+    if (x < 0 || y < 0 || x >= base.width || y >= base.height) return
+    const before = cloneCanvas(mask)
+    pushUndo(before)
+    lastWand.current = { x, y, before, mode }
+    setWandLive(true)
+    applyWand(lastWand.current)
   }
+
+  // moving the tolerance (or the connected switch) redoes the last tap rather than needing a new one
+  useEffect(() => {
+    const w = lastWand.current
+    if (!w) return
+    const id = requestAnimationFrame(() => applyWand(w))
+    return () => cancelAnimationFrame(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tolerance, contiguous])
 
   const onPointerDown = (e: React.PointerEvent) => {
     ;(e.target as Element).setPointerCapture?.(e.pointerId)
@@ -284,6 +397,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         compose()
       }
       wandDown.current = null
+      hideLoupe()
       const [a, b] = [...pointers.current.values()]
       pinch.current = { dist: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, ...tf.current }
     } else if (pointers.current.size === 1) {
@@ -294,8 +408,14 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
       if (tool === 'wand') {
         // the wand acts on release, so a second finger can still turn the touch into a pinch
         wandDown.current = { id: e.pointerId, x: e.clientX, y: e.clientY }
+        if (e.pointerType === 'touch') {
+          showLoupe(e.clientX, e.clientY)
+          drawLoupe()
+        }
         return
       }
+      forgetWand()
+      if (e.pointerType === 'touch') showLoupe(e.clientX, e.clientY)
       const p = toImage(e.clientX, e.clientY)
       stroke.current = { last: p, before: cloneCanvas(maskRef.current!) }
       pushUndo(stroke.current.before)
@@ -307,6 +427,10 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const onPointerMove = (e: React.PointerEvent) => {
     if (pointers.current.has(e.pointerId)) pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     setCursor({ x: e.clientX, y: e.clientY })
+    if (loupeAt.current && pointers.current.size === 1) {
+      showLoupe(e.clientX, e.clientY)
+      drawLoupe()
+    }
     if (pinch.current) {
       if (pointers.current.size >= 2) {
         const [a, b] = [...pointers.current.values()]
@@ -338,8 +462,10 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     const w = wandDown.current
     if (w && w.id === e.pointerId) {
       wandDown.current = null
-      if (e.type === 'pointerup' && Math.hypot(e.clientX - w.x, e.clientY - w.y) < 10) wandAt(e.clientX, e.clientY)
+      // it takes the spot under the pointer on release, so a finger can slide to aim with the loupe
+      if (e.type === 'pointerup') wandAt(e.clientX, e.clientY)
     }
+    hideLoupe()
     pointers.current.delete(e.pointerId)
     if (pointers.current.size < 2) pinch.current = spaceHeld.current && pointers.current.size === 1 ? pinch.current : null
     if (pointers.current.size === 0) stroke.current = null
@@ -385,6 +511,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const withHistory = useCallback((fn: (mask: HTMLCanvasElement) => void) => {
     const mask = maskRef.current
     if (!mask) return
+    forgetWand()
     pushUndo(cloneCanvas(mask))
     fn(mask)
     compose()
@@ -475,6 +602,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         onPointerLeave={() => setCursor(null)}
       >
         <canvas ref={viewRef} className="mask-view" />
+        <canvas ref={loupeRef} className="mask-loupe" style={{ width: LOUPE, height: LOUPE, left: loupePos?.left, top: loupePos?.top, display: loupePos ? 'block' : 'none' }} />
         {cursor && tool === 'brush' && (
           <div
             className="brush-ring"
@@ -525,7 +653,9 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         <p className="faint" style={{ fontSize: 11, margin: '6px 0 0' }}>
           {tool === 'brush'
             ? 'One finger paints · pinch to zoom in close · on desktop scroll zooms, hold space to pan. '
-            : `Tap a colour to ${mode} everything close to it. Raise the tolerance to take more, lower it if it spills; undo and tap again to retry. `}
+            : wandLive
+              ? 'Move the tolerance to grow or shrink that last tap; it updates as you drag. Tap again for the next area. '
+              : `Tap a colour to ${mode} everything close to it, then adjust the tolerance to fit. On a phone, slide your finger to aim before lifting. `}
           Edits run at {workWidth}px for speed; Apply writes them back onto the full {original.width} × {original.height}px image.
         </p>
       </div>

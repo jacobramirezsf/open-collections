@@ -368,6 +368,8 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
   repeating-conic-gradient(#e3e0d9 0% 25%, #efece6 0% 50%); background-size: 16px 16px; cursor: crosshair; }
 .mask-view { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .brush-ring { position: fixed; border: 1.5px solid rgba(20,20,20,0.85); outline: 1.5px solid rgba(255,255,255,0.8); border-radius: 50%; pointer-events: none; z-index: 90; }
+.mask-loupe { position: fixed; z-index: 91; border-radius: 50%; pointer-events: none; border: 2px solid #fff; box-shadow: 0 0 0 1px rgba(20,20,20,0.55), 0 8px 24px rgba(0,0,0,0.3);
+  background: repeating-conic-gradient(#d9d6cf 0% 25%, #efece6 0% 50%); background-size: 16px 16px; }
 .mask-dock { flex: 0 0 auto; padding: 10px 12px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--bg); }
 .mask-dock .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
 .mask-dock .controls-wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
