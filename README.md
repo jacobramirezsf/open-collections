@@ -84,6 +84,7 @@ Environment variables:
 | --- | --- | --- |
 | `INDEX_URL` | Vercel (all envs) | URL of the built `index.sqlite` — a GitHub release asset (from `npm run index:upload`); downloaded into `/tmp` on cold start |
 | `PHOTOROOM_API_KEY` or `FAL_KEY` | Vercel (production) | Optional; enables “Precise cutout” in the editor. Photoroom Remove Background API (monthly plan) or Bria RMBG 2.0 on fal.ai (pay per image). Replaces `REMOVE_BG_KEY`: remove.bg's API closed on 1 December 2026. `CUTOUT_PROVIDER=photoroom\|fal` picks one if both are set; `REMOVEBG_DAILY_CAP` sets the per-IP daily cap (default 20) |
+| `ADMIN_USERS` | Vercel (production) | Optional; comma-separated usernames allowed to open the accounts page at `#/admin` (signup dates, optional emails, last synced save). Unset means nobody can |
 | `SERPAPI_KEY` | Vercel (production + preview) | Patent search via SerpAPI's `google_patents` engine (also read as `SERPAPI_API_KEY` / `SERP_API_KEY`); without it, or when it fails, searches go straight to Google Patents, which throttles Vercel's IPs quickly |
 | `BLOB_READ_WRITE_TOKEN` | auto (connected store) | Used only to persist precise-cutout quota counters |
 

@@ -12,6 +12,7 @@ import ContactSheet from './components/ContactSheet'
 import CanvasStudio from './components/CanvasStudio'
 import { openNewCanvas } from './lib/canvas'
 import Intro, { introSeen, markIntroSeen } from './components/Intro'
+import Admin from './components/Admin'
 import SavePrompt from './components/SavePrompt'
 import Studio, { type StudioMode } from './components/Studio'
 import { AccountPanel, BoardsPanel, Filters, PatentFilters, SaveToBoard, StatusPanel, reversedYears } from './components/Panels'
@@ -29,6 +30,7 @@ type View =
   | { kind: 'sheet'; title: string; items: Item[]; from: View; fromSelection: string[]; fromScroll: number; fromHash: string }
   | { kind: 'canvas'; id: string }
   | { kind: 'studio'; mode: StudioMode }
+  | { kind: 'admin' }
 
 function readUrl(): { query: Query; view: View; tool: Tool } {
   const p = new URLSearchParams(location.search)
@@ -42,6 +44,7 @@ function readUrl(): { query: Query; view: View; tool: Tool } {
   const ed = /^#\/editor\b/.test(location.hash)
   const vt = /^#\/vectorize\b/.test(location.hash)
   const studio: View | null = st ? { kind: 'studio', mode: (st[1] as StudioMode) || 'hub' } : vt ? { kind: 'studio', mode: 'vectorize' } : ed ? { kind: 'studio', mode: 'editor' } : null
+  if (/^#\/admin\b/.test(location.hash)) return { query, view: { kind: 'admin' }, tool }
   return { query, view: studio ?? (cv ? { kind: 'canvas', id: cv[1] } : m ? { kind: 'board', id: m[1] } : { kind: 'search' }), tool }
 }
 
@@ -380,6 +383,15 @@ export default function App() {
           location.hash = mode === 'hub' ? '#/studio' : `#/studio/${mode}`
           setView({ kind: 'studio', mode })
         }}
+        onClose={() => {
+          location.hash = ''
+          setView({ kind: 'search' })
+        }}
+      />
+    )
+  if (view.kind === 'admin')
+    return (
+      <Admin
         onClose={() => {
           location.hash = ''
           setView({ kind: 'search' })

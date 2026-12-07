@@ -8,6 +8,7 @@ import { onAuthChange, signIn, signOut, type AuthState } from '../lib/account'
 import { AccountPanel, BoardsPanel } from './Panels'
 import UploadEditor from './UploadEditor'
 import VectorizeTool from './VectorizeTool'
+import { ToolIntro, markToolIntroSeen, toolIntroSeen } from './Intro'
 
 export type StudioMode = 'hub' | 'editor' | 'vectorize'
 
@@ -72,6 +73,7 @@ export default function Studio({ mode, onMode, onClose }: Props) {
   const [auth, setAuth] = useState<AuthState>({ user: null, syncing: false, error: null })
   const [boards, setBoards] = useState<Board[]>(() => boardStore.list())
   const [toast, setToast] = useState<string | null>(null)
+  const [help, setHelp] = useState(() => mode === 'hub' && !toolIntroSeen('studio'))
 
   useEffect(() => onAuthChange(setAuth), [])
   useEffect(() => boardStore.subscribe(() => setBoards(boardStore.list())), [])
@@ -100,19 +102,20 @@ export default function Studio({ mode, onMode, onClose }: Props) {
   useEffect(() => {
     if (mode !== 'hub') return
     const onPaste = (e: ClipboardEvent) => {
+      if (help) return
       const f = [...(e.clipboardData?.files || [])][0]
       if (f) open(hot, f)
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [mode, hot, open])
+  }, [mode, hot, open, help])
 
   useEffect(() => {
     if (mode !== 'hub') return
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && (panel ? setPanel(null) : onClose())
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && !help && (panel ? setPanel(null) : onClose())
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [mode, panel, onClose])
+  }, [mode, panel, help, onClose])
 
   const back = () => {
     setSeed(null)
@@ -143,6 +146,7 @@ export default function Studio({ mode, onMode, onClose }: Props) {
         </h1>
         <div className="row" style={{ gap: 6 }}>
           <button className="btn" onClick={onClose}>Collections</button>
+          <button className="btn quiet" onClick={() => setHelp(true)}>How it works</button>
           <button className="btn" onClick={() => setPanel('boards')}>Boards{boards.length > 1 ? ` (${boards.length})` : ''}</button>
           <button className={'btn' + (auth.user ? ' active' : '')} onClick={() => setPanel('account')} title={auth.user ? `Signed in as ${auth.user}` : 'Sign in so saves persist on your account'}>
             {auth.user ? `@${auth.user}` : 'Sign in'}
@@ -222,6 +226,7 @@ export default function Studio({ mode, onMode, onClose }: Props) {
           onDelete={(b) => boardStore.remove(b.id)}
         />
       )}
+      {help && <ToolIntro kind="studio" onClose={() => { markToolIntroSeen('studio'); setHelp(false) }} />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   )

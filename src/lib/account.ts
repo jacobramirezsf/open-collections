@@ -105,6 +105,16 @@ export async function signIn(action: 'login' | 'signup', username: string, passw
   await startSync()
 }
 
+// Whether the signed-in account is the site owner's (may open the accounts page).
+export async function fetchIsAdmin(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/admin?check=1')
+    return res.ok && !!(await res.json())?.admin
+  } catch {
+    return false
+  }
+}
+
 // Optional email: enables password reset and early access to experimental tools.
 export async function fetchEmail(): Promise<string | null> {
   const r = await api('/api/auth', { method: 'POST', body: JSON.stringify({ action: 'me' }) }).catch(() => null)

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Item, SourceInfo } from '../../shared/types'
 import { FAVORITES_ID, type Board } from '../lib/boards'
 import type { Query } from '../lib/api'
-import { fetchEmail, requestReset, resetPassword, setEmail } from '../lib/account'
+import { fetchEmail, fetchIsAdmin, requestReset, resetPassword, setEmail } from '../lib/account'
 
 export function useBodyLock() {
   useEffect(() => {
@@ -369,14 +369,22 @@ export function AccountPanel({ auth, onClose, onSignIn, onSignOut }: {
   const [myEmail, setMyEmail] = useState<string | null>(null)
   const [editingEmail, setEditingEmail] = useState(false)
 
+  const [isAdmin, setIsAdmin] = useState(false)
   useEffect(() => {
     if (auth.user) void fetchEmail().then(setMyEmail)
+    if (auth.user) void fetchIsAdmin().then(setIsAdmin)
+    else setIsAdmin(false)
   }, [auth.user])
 
   if (auth.user) {
     return (
       <SidePanel title="Account" onClose={onClose}>
         <p style={{ marginTop: 0 }}>Signed in as <b>{auth.user}</b></p>
+        {isAdmin && (
+          <p style={{ margin: '0 0 10px' }}>
+            <button className="btn small" onClick={() => { onClose(); location.hash = '#/admin' }}>Accounts and activity</button>
+          </p>
+        )}
         <p className="muted" style={{ fontSize: 13 }}>
           {auth.syncing ? 'Syncing…' : auth.error ? auth.error : 'Your boards, edits and canvases sync to this account and follow you across browsers and devices.'}
         </p>

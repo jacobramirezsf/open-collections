@@ -12,6 +12,7 @@ import { isLocalUrl, proxyImageUrl, uploadEdit } from '../lib/api'
 import { saveImage } from '../lib/save'
 import { onAuthChange } from '../lib/account'
 import { useBodyLock } from './Panels'
+import { ToolIntro, markToolIntroSeen, toolIntroSeen } from './Intro'
 import type { Item } from '../../shared/types'
 
 const CANVAS_W = 1000 // internal units; height = CANVAS_W / aspect
@@ -89,6 +90,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const pan = useRef<null | { x: number; y: number; vx: number; vy: number }>(null)
   const [picker, setPicker] = useState(false)
   const [menu, setMenu] = useState(false)
+  const [help, setHelp] = useState(() => !toolIntroSeen('canvas'))
   const [busy, setBusy] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const [snap, setSnap] = useState<{ v: boolean; h: boolean }>({ v: false, h: false })
@@ -849,6 +851,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         <button className="btn" onClick={onClose}>← Back</button>
         <button className="btn link" style={{ fontWeight: 700 }} onClick={() => { const n = prompt('Canvas name', doc.name); if (n) canvasStore.update(id, { name: n }) }}>{doc.name}</button>
         <button className="btn small" onClick={() => setMenu(true)}>☰</button>
+        <button className="btn small" onClick={() => setHelp(true)} aria-label="How Canvas works" title="How Canvas works">?</button>
         <span style={{ flex: 1 }} />
         <button className="btn small" onClick={undo} disabled={!history.current.length} aria-label="Undo">↩</button>
         <button className="btn small" onClick={redo} disabled={!future.current.length} aria-label="Redo">↪</button>
@@ -946,6 +949,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           </div>
         )}
       </div>
+      {help && <ToolIntro kind="canvas" onClose={() => { markToolIntroSeen('canvas'); setHelp(false) }} />}
       <div className="canvas-dock">
         <div className="chips" style={{ margin: 0 }}>
           <button className="btn small primary" onClick={() => setPicker(true)}>+ Add image</button>

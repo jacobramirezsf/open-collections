@@ -39,11 +39,17 @@ export default function Intro({ onClose, total }: { onClose: () => void; total?:
               Flickr Commons and a dozen more, indexed together. Public domain first, so you can actually use what you find.
             </li>
             <li>
-              <b>Edit anything.</b> Cut out the background, erase and restore by hand, then stack effects (halftone, riso,
-              CMYK separations, ASCII, embroidery) and print it onto real paper stock, deckle-edge sheets or fabric.
+              <b>Edit what you find.</b> Open any image and press Edit. Cut out the background, erase and restore by hand
+              or with the magic wand, crop, then stack effects (halftone, riso, CMYK separations, ASCII, embroidery) and
+              print it onto real paper stock, deckle-edge sheets or fabric.
             </li>
             <li>
-              <b>Collage it.</b> Arrange your edits on a canvas, move and scale them, set a paper or fabric background, export the whole thing.
+              <b>Studio is for your own images.</b> Bring in a photo, scan or drawing and use the same editor on it, or
+              turn line art into vector paths for a plotter, CNC or embroidery machine.
+            </li>
+            <li>
+              <b>Canvas is where pieces come together.</b> A blank page for collage: add your edits, saved images, uploads
+              and text, move and scale them, set a paper or fabric background, and export the whole thing.
             </li>
             <li>
               <b>Take it with you.</b> Full-resolution downloads, vector SVG where it makes sense, and boards to keep track of what you found.
@@ -56,6 +62,80 @@ export default function Intro({ onClose, total }: { onClose: () => void; total?:
         </div>
         <div className="intro-actions">
           <button className="btn primary" onClick={onClose}>Start looking</button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+// ---- Canvas and Studio: a short explanation the first time each one is opened ----
+export type ToolIntroKind = 'canvas' | 'studio'
+const toolKey = (k: ToolIntroKind) => `open-collections:${k}-intro-seen:v1`
+
+export function toolIntroSeen(k: ToolIntroKind): boolean {
+  try {
+    return localStorage.getItem(toolKey(k)) === '1'
+  } catch {
+    return true
+  }
+}
+
+export function markToolIntroSeen(k: ToolIntroKind) {
+  try {
+    localStorage.setItem(toolKey(k), '1')
+  } catch {
+    /* ignore */
+  }
+}
+
+const TOOL_INTROS: Record<ToolIntroKind, { title: string; lead: string; points: [string, string][]; foot: string; go: string }> = {
+  canvas: {
+    title: 'Canvas',
+    lead: 'A page for putting images together: a collage, a poster, a design on a shirt. It starts empty and you add pieces to it.',
+    points: [
+      ['Add pieces.', '“+ Add image” brings in anything from your Edits and boards, or a file from your device. “+ Add text” sets type in a choice of fonts and shapes.'],
+      ['Arrange them.', 'Drag a piece to move it. Pinch, or drag a corner, to resize; use the round handle to rotate. The strip of thumbnails sets which piece sits in front.'],
+      ['Adjust a piece.', 'Select one to change how it blends with what is underneath, its opacity, flip or duplicate it, lock it in place, or erase parts of it.'],
+      ['Set the page.', 'Choose the shape of the canvas and a background: a colour, a paper or fabric, or a garment to see the design on.'],
+      ['Keep it.', 'Download the finished image at the size you pick, or Save to Edits. Canvases save as you go; the ☰ menu starts a new one or switches between them.'],
+    ],
+    foot: 'To use an image from the collections here, favorite it or save it to a board first, or edit it and press Save to Edits. It then shows up under “+ Add image”.',
+    go: 'Open the canvas',
+  },
+  studio: {
+    title: 'Studio',
+    lead: 'Studio is for your own images: photos, scans, drawings, screenshots. Pick a tool, then choose a file, drag one onto the tile, or paste.',
+    points: [
+      ['Editor.', 'Remove the background, erase and restore with a brush or the magic wand, and crop. Then stack effects such as halftone, dither, riso, CMYK separations, engraving and embroidery, and print the result onto paper or fabric.'],
+      ['Vectorize.', 'Turns line art, logos and flat artwork into SVG: single-stroke centerlines for plotters and CNC, smooth outlines, or flat colour shapes. It can also plan a running stitch and export a DST file for an embroidery machine. This one is still being worked on.'],
+      ['Saving.', 'Download at full resolution, or save to your Edits board. Saved edits can be added to a Canvas.'],
+    ],
+    foot: 'The same editor is on every image in the collections: open one from the search and press Edit.',
+    go: 'Got it',
+  },
+}
+
+export function ToolIntro({ kind, onClose }: { kind: ToolIntroKind; onClose: () => void }) {
+  useBodyLock()
+  const t = TOOL_INTROS[kind]
+  return (
+    <>
+      <div className="backdrop" style={{ zIndex: 88 }} onClick={onClose} />
+      <div className="intro" role="dialog" aria-modal="true" aria-label={`About ${t.title}`}>
+        <div className="intro-body">
+          <h1 className="intro-title">{t.title}</h1>
+          <p className="intro-lead">{t.lead}</p>
+          <ul className="intro-list">
+            {t.points.map(([head, text]) => (
+              <li key={head}>
+                <b>{head}</b> {text}
+              </li>
+            ))}
+          </ul>
+          <p className="intro-foot">{t.foot}</p>
+        </div>
+        <div className="intro-actions">
+          <button className="btn primary" onClick={onClose}>{t.go}</button>
         </div>
       </div>
     </>
