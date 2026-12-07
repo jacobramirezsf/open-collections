@@ -465,7 +465,6 @@ export default function App() {
         >
           <input type="search" value={text} onChange={(e) => setText(e.target.value)} placeholder={tool === 'patents' ? 'Search patent drawings: goggles, sewing machine, roller skate…' : 'Search chairs, helmets, posters, embroidery, spacecraft…'} autoFocus={!initial.query.q} aria-label="Search" />
           <button className="btn primary" type="submit">Search</button>
-          <button className={'btn' + (showFilters ? ' active' : '')} type="button" onClick={() => setShowFilters((v) => !v)}>Filters</button>
         </form>
         {/* about the results: what came back and from where on the left, how to view them on the right */}
         <div className="toolbar">
@@ -478,7 +477,9 @@ export default function App() {
           <span className="toolbar-gap" />
           <button className={'btn' + (selectMode ? ' active' : '')} onClick={() => { setSelectMode((v) => !v); if (selectMode) setSelected(new Set()) }}>Select</button>
           <span className="bar-div" />
-          <span className="faint hide-mobile" style={{ fontSize: 12 }}>Per page</span>
+          {/* what comes back and how it is laid out: filters, page size, density */}
+          <button className={'btn' + (showFilters ? ' active' : '')} type="button" onClick={() => setShowFilters((v) => !v)}>Filters</button>
+          <span className="faint hide-mobile" style={{ fontSize: 12, marginLeft: 4 }}>Per page</span>
           <div className="seg" title="Results per page">
             {(tool === 'patents' ? [50, 100] : [100, 250, 500]).map((n) => (
               <button key={n} className={query.limit === n ? 'active' : ''} onClick={() => apply({ limit: n })}>{n}</button>

@@ -70,7 +70,6 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 .btn.quiet:hover { color: var(--fg); }
 .brand { align-items: center; }
 .brand .right { gap: 8px; }
-.searchrow .btn.primary + .btn { padding: 0 14px; }
 .toolbar .status b { color: var(--fg); font-weight: 600; }
 
 /* Filters */
