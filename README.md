@@ -54,8 +54,8 @@ See [docs/architecture.md](docs/architecture.md), [docs/sources.md](docs/sources
 | `si` | Smithsonian (Cooper Hewitt, NMAH, SAAM, NPG, NASM, Freer, Hirshhorn, NMAAHC, NMAI, NMNH Anthropology, Postal Museum, Smithsonian 3D) | Open Access bulk metadata (public S3) + IDS images + Voyager 3D packages | CC0 |
 | `nasa3d` | NASA 3D Resources | science.nasa.gov WordPress REST | Public domain (NASA) |
 
-No API keys are required for any source. The only optional key is `REMOVE_BG_KEY` (remove.bg) for
-the halftone editor's background-removal step. Records whose rights cannot be confirmed are labeled
+No API keys are required for any source. The only optional key is `PHOTOROOM_API_KEY` or `FAL_KEY`
+for the editor's “Precise cutout” (the standard cutout runs on-device and needs no key). Records whose rights cannot be confirmed are labeled
 “Rights unclear — check source”, and the “Public domain / open access only” filter (on by default)
 excludes them. Every item links to its original institutional record.
 
@@ -83,9 +83,9 @@ Environment variables:
 | Name | Where | Purpose |
 | --- | --- | --- |
 | `INDEX_URL` | Vercel (all envs) | URL of the built `index.sqlite` — a GitHub release asset (from `npm run index:upload`); downloaded into `/tmp` on cold start |
-| `REMOVE_BG_KEY` | Vercel (production) | Optional; enables “Remove background” in the editor (remove.bg API, paid credits, per-IP daily cap) |
+| `PHOTOROOM_API_KEY` or `FAL_KEY` | Vercel (production) | Optional; enables “Precise cutout” in the editor. Photoroom Remove Background API (monthly plan) or Bria RMBG 2.0 on fal.ai (pay per image). Replaces `REMOVE_BG_KEY`: remove.bg's API closed on 1 December 2026. `CUTOUT_PROVIDER=photoroom\|fal` picks one if both are set; `REMOVEBG_DAILY_CAP` sets the per-IP daily cap (default 20) |
 | `SERPAPI_KEY` | Vercel (production + preview) | Patent search via SerpAPI's `google_patents` engine (also read as `SERPAPI_API_KEY` / `SERP_API_KEY`); without it, or when it fails, searches go straight to Google Patents, which throttles Vercel's IPs quickly |
-| `BLOB_READ_WRITE_TOKEN` | auto (connected store) | Used only to persist remove.bg quota counters |
+| `BLOB_READ_WRITE_TOKEN` | auto (connected store) | Used only to persist precise-cutout quota counters |
 
 Refreshing data = run the ingest scripts locally, `npm run index:build`, `npm run index:upload`,
 then redeploy (push to `main` or `vercel deploy --prod`).
@@ -163,7 +163,7 @@ jurisdictions are labeled “check jurisdiction”.
 ## Editor (Edit button on any image)
 
 Every image item has an **Edit** action in the viewer: **background removal**
-(remove.bg, `REMOVE_BG_KEY`), a **texture rack** — halftone (with vector SVG export), dither,
+(on-device, or a hosted “Precise cutout” with `PHOTOROOM_API_KEY` / `FAL_KEY`), a **texture rack** — halftone (with vector SVG export), dither,
 riso grain, riso 2-color (misregistered two-ink separation), stipple, glyphs, ASCII (with .txt
 export), crosshatch, duotone/cyanotype, CMYK halftone (with 4× vector SVG plate export at classic
 screen angles), pixelate, gradient (photo→mesh gradient), paper grain — all classic
@@ -186,8 +186,8 @@ Linocut — solid block, cut-away paper, mid-tones as hand-gouged parallel cuts 
 with wobble and chatter; Engraving — banknote-style lines that swell with darkness and bend around
 the forms, crossed in the darks), and **Vectorize** (the engine and settings last used on the
 vectorizer page, below — works on the original or on the background-removed cutout). The full-resolution image is loaded
-through the same-origin proxy, optionally sent through remove.bg (server-side, `/api/removebg`,
-needs `REMOVE_BG_KEY`), then screened client-side (rotated dot/line/square grid, adjustable cell,
+through the same-origin proxy, optionally sent through the hosted cutout service (server-side, `/api/removebg`,
+needs `PHOTOROOM_API_KEY` or `FAL_KEY`), then screened client-side (rotated dot/line/square grid, adjustable cell,
 angle, gain, ink/paper colours, transparency-aware). The preview runs at ≤1800px; exports re-render
 the identical screen from the full-res source as a **PNG up to ~8000px** (size picker: source / 1.5× / 2×,
 64 MP ceiling) or as a **vector SVG** (each dot a real shape — resolution-independent, ready for

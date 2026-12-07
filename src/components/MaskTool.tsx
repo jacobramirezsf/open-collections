@@ -1,5 +1,6 @@
 // Erase & restore (mask refinement): paint away parts of an image or paint the original back,
-// with a soft brush, deep pinch-zoom, invert / soften / shrink / expand, and undo — the manual
+// with a soft brush or a magic wand (tap a colour to take that whole area), deep pinch-zoom,
+// invert / soften / shrink / expand, and undo — the manual
 // mask workflow from collage apps, done non-destructively over the pristine original.
 import { useCallback, useEffect, useRef, useState } from 'react'
 
@@ -30,6 +31,69 @@ function cloneCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
   return c
 }
 
+// Magic wand: every pixel whose colour is within `tol` (largest channel difference, 0–255) of the
+// colour under the tap. Contiguous keeps only the area connected to the tap; otherwise it takes
+// that colour wherever it appears. Returns a white canvas whose alpha is the selection. Pixels just
+// outside the edge get partial alpha by how close their colour is, so the cut is not stair-stepped
+// and the antialiased fringe between a subject and a flat background goes with the background.
+function wandSelect(img: ImageData, sx: number, sy: number, tol: number, contiguous: boolean): HTMLCanvasElement | null {
+  const { width: w, height: h, data: d } = img
+  if (sx < 0 || sy < 0 || sx >= w || sy >= h) return null
+  // the reference is the average of the 3×3 under the tap, so one noisy pixel does not decide it
+  let r0 = 0, g0 = 0, b0 = 0, n = 0
+  for (let y = Math.max(0, sy - 1); y <= Math.min(h - 1, sy + 1); y++) {
+    for (let x = Math.max(0, sx - 1); x <= Math.min(w - 1, sx + 1); x++) {
+      const i = (y * w + x) * 4
+      r0 += d[i]; g0 += d[i + 1]; b0 += d[i + 2]; n++
+    }
+  }
+  r0 /= n; g0 /= n; b0 /= n
+  const diff = (p: number) => {
+    const i = p * 4
+    return Math.max(Math.abs(d[i] - r0), Math.abs(d[i + 1] - g0), Math.abs(d[i + 2] - b0))
+  }
+  const sel = new Uint8Array(w * h) // alpha of the selection
+  if (contiguous) {
+    const stack = new Int32Array(w * h)
+    let top = 0
+    const seed = sy * w + sx
+    sel[seed] = 255
+    stack[top++] = seed
+    while (top) {
+      const p = stack[--top]
+      const x = p % w
+      if (x > 0 && !sel[p - 1] && diff(p - 1) <= tol) { sel[p - 1] = 255; stack[top++] = p - 1 }
+      if (x < w - 1 && !sel[p + 1] && diff(p + 1) <= tol) { sel[p + 1] = 255; stack[top++] = p + 1 }
+      if (p >= w && !sel[p - w] && diff(p - w) <= tol) { sel[p - w] = 255; stack[top++] = p - w }
+      if (p < w * (h - 1) && !sel[p + w] && diff(p + w) <= tol) { sel[p + w] = 255; stack[top++] = p + w }
+    }
+  } else {
+    for (let p = 0; p < w * h; p++) if (diff(p) <= tol) sel[p] = 255
+  }
+  // feather: the ring of pixels touching the selection
+  const ramp = tol + 12
+  const edge: number[] = []
+  for (let p = 0; p < w * h; p++) {
+    if (sel[p]) continue
+    const x = p % w
+    if ((x > 0 && sel[p - 1] === 255) || (x < w - 1 && sel[p + 1] === 255) || (p >= w && sel[p - w] === 255) || (p < w * (h - 1) && sel[p + w] === 255)) edge.push(p)
+  }
+  for (const p of edge) sel[p] = Math.max(0, Math.round(255 * (1 - (diff(p) - tol) / ramp)))
+  const out = document.createElement('canvas')
+  out.width = w
+  out.height = h
+  const oc = out.getContext('2d')!
+  const od = oc.createImageData(w, h)
+  for (let p = 0; p < w * h; p++) {
+    if (!sel[p]) continue
+    const i = p * 4
+    od.data[i] = od.data[i + 1] = od.data[i + 2] = 255
+    od.data[i + 3] = sel[p]
+  }
+  oc.putImageData(od, 0, 0)
+  return out
+}
+
 export default function MaskTool({ original, current, onApply, onClose }: Props) {
   const stageRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<HTMLCanvasElement>(null)
@@ -45,7 +109,13 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const undoStack = useRef<Blob[]>([])
   const redoStack = useRef<Blob[]>([])
 
+  const basePixels = useRef<ImageData | null>(null) // read once, on the first wand tap
+  const wandDown = useRef<null | { id: number; x: number; y: number }>(null)
+
   const [mode, setMode] = useState<'erase' | 'restore'>('erase')
+  const [tool, setTool] = useState<'brush' | 'wand'>('brush')
+  const [tolerance, setTolerance] = useState(24) // 0–255, largest channel difference
+  const [contiguous, setContiguous] = useState(true)
   const [size, setSize] = useState(44) // screen px
   const [soft, setSoft] = useState(0.55) // 0 hard … 1 soft
   const [histLen, setHistLen] = useState({ u: 0, r: 0 })
@@ -182,6 +252,23 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     compose()
   }, [size, stamp, compose])
 
+  // ---- magic wand ----
+  const wandAt = (cx: number, cy: number) => {
+    const base = baseRef.current
+    const mask = maskRef.current
+    if (!base || !mask) return
+    const p = toImage(cx, cy)
+    if (!basePixels.current) basePixels.current = base.getContext('2d')!.getImageData(0, 0, base.width, base.height)
+    const sel = wandSelect(basePixels.current, Math.floor(p.x), Math.floor(p.y), tolerance, contiguous)
+    if (!sel) return
+    pushUndo(cloneCanvas(mask))
+    const mc = mask.getContext('2d')!
+    mc.globalCompositeOperation = mode === 'erase' ? 'destination-out' : 'source-over'
+    mc.drawImage(sel, 0, 0)
+    mc.globalCompositeOperation = 'source-over'
+    compose()
+  }
+
   const onPointerDown = (e: React.PointerEvent) => {
     ;(e.target as Element).setPointerCapture?.(e.pointerId)
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
@@ -196,11 +283,17 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         stroke.current = null
         compose()
       }
+      wandDown.current = null
       const [a, b] = [...pointers.current.values()]
       pinch.current = { dist: Math.hypot(a.x - b.x, a.y - b.y), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, ...tf.current }
     } else if (pointers.current.size === 1) {
       if (spaceHeld.current) {
         pinch.current = { dist: 0, cx: e.clientX, cy: e.clientY, ...tf.current }
+        return
+      }
+      if (tool === 'wand') {
+        // the wand acts on release, so a second finger can still turn the touch into a pinch
+        wandDown.current = { id: e.pointerId, x: e.clientX, y: e.clientY }
         return
       }
       const p = toImage(e.clientX, e.clientY)
@@ -242,6 +335,11 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   }
 
   const onPointerUp = (e: React.PointerEvent) => {
+    const w = wandDown.current
+    if (w && w.id === e.pointerId) {
+      wandDown.current = null
+      if (e.type === 'pointerup' && Math.hypot(e.clientX - w.x, e.clientY - w.y) < 10) wandAt(e.clientX, e.clientY)
+    }
     pointers.current.delete(e.pointerId)
     if (pointers.current.size < 2) pinch.current = spaceHeld.current && pointers.current.size === 1 ? pinch.current : null
     if (pointers.current.size === 0) stroke.current = null
@@ -377,7 +475,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         onPointerLeave={() => setCursor(null)}
       >
         <canvas ref={viewRef} className="mask-view" />
-        {cursor && (
+        {cursor && tool === 'brush' && (
           <div
             className="brush-ring"
             style={{ width: size, height: size, left: cursor.x - size / 2, top: cursor.y - size / 2 }}
@@ -386,6 +484,10 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
       </div>
       <div className="mask-dock">
         <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+          <div className="seg">
+            <button type="button" className={tool === 'brush' ? 'active' : ''} onClick={() => setTool('brush')}>Brush</button>
+            <button type="button" className={tool === 'wand' ? 'active' : ''} onClick={() => setTool('wand')} title="Tap a colour to erase or restore that whole area">Magic wand</button>
+          </div>
           <div className="seg">
             <button type="button" className={mode === 'erase' ? 'active' : ''} onClick={() => setMode('erase')}>Erase</button>
             <button type="button" className={mode === 'restore' ? 'active' : ''} onClick={() => setMode('restore')}>Restore</button>
@@ -398,19 +500,33 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
             <button className="btn small" onClick={reset}>Reset</button>
           </div>
         </div>
-        <div className="controls-wrap" style={{ marginTop: 8 }}>
-          <label className="slider">
-            <span className="label">Brush size · {size}px</span>
-            <input type="range" min={10} max={140} step={2} value={size} onChange={(e) => setSize(Number(e.target.value))} />
-          </label>
-          <label className="slider">
-            <span className="label">Softness · {Math.round(soft * 100)}%</span>
-            <input type="range" min={0} max={1} step={0.05} value={soft} onChange={(e) => setSoft(Number(e.target.value))} />
-          </label>
-        </div>
+        {tool === 'brush' ? (
+          <div className="controls-wrap" style={{ marginTop: 8 }}>
+            <label className="slider">
+              <span className="label">Brush size · {size}px</span>
+              <input type="range" min={10} max={140} step={2} value={size} onChange={(e) => setSize(Number(e.target.value))} />
+            </label>
+            <label className="slider">
+              <span className="label">Softness · {Math.round(soft * 100)}%</span>
+              <input type="range" min={0} max={1} step={0.05} value={soft} onChange={(e) => setSoft(Number(e.target.value))} />
+            </label>
+          </div>
+        ) : (
+          <div className="controls-wrap" style={{ marginTop: 8, alignItems: 'end' }}>
+            <label className="slider">
+              <span className="label">Tolerance · {tolerance}</span>
+              <input type="range" min={0} max={120} step={1} value={tolerance} onChange={(e) => setTolerance(Number(e.target.value))} />
+            </label>
+            <label className="check" style={{ height: 30 }} title="On: only the area connected to where you tap. Off: that colour everywhere in the image.">
+              <input type="checkbox" checked={contiguous} onChange={(e) => setContiguous(e.target.checked)} /> Connected area only
+            </label>
+          </div>
+        )}
         <p className="faint" style={{ fontSize: 11, margin: '6px 0 0' }}>
-          One finger paints · pinch to zoom in close · on desktop scroll zooms, hold space to pan.
-          Painting runs at {workWidth}px for speed; Apply writes it back onto the full {original.width} × {original.height}px image.
+          {tool === 'brush'
+            ? 'One finger paints · pinch to zoom in close · on desktop scroll zooms, hold space to pan. '
+            : `Tap a colour to ${mode} everything close to it. Raise the tolerance to take more, lower it if it spills; undo and tap again to retry. `}
+          Edits run at {workWidth}px for speed; Apply writes them back onto the full {original.width} × {original.height}px image.
         </p>
       </div>
     </div>

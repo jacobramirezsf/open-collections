@@ -1,7 +1,7 @@
 // Texture effects for the editor: classic print/analog techniques (ordered + error-diffusion
 // dithering, riso-style grain, stippling, glyph mosaics, crosshatch, duotone/cyanotype, pixelate,
 // paper grain) implemented scale-aware so the tuned preview re-renders identically at print
-// resolution. All pure canvas; transparent pixels (remove.bg cutouts) are respected.
+// resolution. All pure canvas; transparent pixels (cutouts) are respected.
 
 import { type Screen, renderScreen as renderHalftoneScreen } from './halftone'
 import { renderRiso3 } from './riso3'
