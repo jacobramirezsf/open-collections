@@ -1057,29 +1057,53 @@ export default function CanvasStudio({ id, onClose }: Props) {
     setErasing({ id: p.id, canvas: toCanvas(im), display, mask: m ? toCanvas(m) : null })
   }
 
-  // Free on-device cutout, the same one the image editor uses. The model traces the outline at a
-  // working size and that outline is applied to the piece at its own resolution.
-  const cutOut = async (p: CanvasPiece) => {
-    setBusy('Removing background on-device…')
+  // Background removal, the same two routes as the image editor: the free one that runs on the
+  // device, and the precise one that sends the picture to the cutout service (it costs a studio
+  // credit, so it is the second thing to try). Either way the outline is traced at a working size
+  // and kept as the layer's mask, so the image itself is untouched.
+  const cutOut = async (p: CanvasPiece, precise = false) => {
+    setBusy(precise ? 'Removing background (precise)…' : 'Removing background on-device…')
     try {
       const im = (p.hi ? await loadImage(p.hi) : null) || (await loadImage(p.src))
       if (!im) throw new Error('the image would not load')
-      const small = toWidth(im, Math.round(im.naturalWidth * Math.min(1, 2400 / Math.max(im.naturalWidth, im.naturalHeight))))
-      const input: Blob = await new Promise((r, j) => small.toBlob((b) => (b ? r(b) : j(new Error('encode failed'))), 'image/png'))
-      const { removeBackground } = await import('@imgly/background-removal')
-      const out = await removeBackground(input, {
-        output: { format: 'image/png', quality: 1 },
-        progress: (key: string, cur: number, total: number) => {
-          if (key.startsWith('fetch:')) setBusy(`Preparing cutout model… ${total ? Math.round((cur / total) * 100) : 0}%`)
-          else setBusy('Removing background on-device…')
-        },
-      })
+      const small = toWidth(im, Math.round(im.naturalWidth * Math.min(1, (precise ? 2200 : 2400) / Math.max(im.naturalWidth, im.naturalHeight))))
+      let out: Blob
+      if (precise) {
+        // sent as a JPEG to stay under the request limit; one with transparency goes onto white first
+        const flat = document.createElement('canvas')
+        flat.width = small.width
+        flat.height = small.height
+        const fc = flat.getContext('2d')!
+        fc.fillStyle = '#fff'
+        fc.fillRect(0, 0, flat.width, flat.height)
+        fc.drawImage(small, 0, 0)
+        const res = await fetch('/api/removebg', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ image: flat.toDataURL('image/jpeg', 0.92) }) })
+        if (!res.ok) {
+          let msg = `the cutout service answered ${res.status}`
+          try {
+            msg = (await res.json())?.error || msg
+          } catch { /* keep the status */ }
+          throw new Error(msg)
+        }
+        out = await res.blob()
+      } else {
+        const input: Blob = await new Promise((r, j) => small.toBlob((b) => (b ? r(b) : j(new Error('encode failed'))), 'image/png'))
+        const { removeBackground } = await import('@imgly/background-removal')
+        out = await removeBackground(input, {
+          output: { format: 'image/png', quality: 1 },
+          progress: (key: string, cur: number, total: number) => {
+            if (key.startsWith('fetch:')) setBusy(`Preparing cutout model… ${total ? Math.round((cur / total) * 100) : 0}%`)
+            else setBusy('Removing background on-device…')
+          },
+        })
+      }
       const url = URL.createObjectURL(out)
       const cut = await loadImage(url)
       URL.revokeObjectURL(url)
       if (!cut) throw new Error('the cutout came back empty')
       // Kept as the layer's mask, not cut into the image: anything the cutout took by mistake
-      // can be painted back with Erase / restore. It joins whatever was already erased.
+      // can be painted back with Erase / restore. A new cutout starts from the whole image, so
+      // trying the precise one after the standard one is not held to the first one's mistakes.
       const mask = document.createElement('canvas')
       mask.width = cut.naturalWidth
       mask.height = cut.naturalHeight
@@ -1089,7 +1113,6 @@ export default function CanvasStudio({ id, onClose }: Props) {
       ctx.fillStyle = '#fff'
       ctx.fillRect(0, 0, mask.width, mask.height)
       ctx.globalCompositeOperation = 'source-over'
-      await applyMask(mask, maskOf(p))
       const cur = canvasStore.get(id)
       if (!cur) return
       snapshot()
@@ -1568,7 +1591,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
               <button className="btn small" onClick={() => void openErase(one)} disabled={!!busy} title="Paint parts of this layer away, or paint erased parts back, with the other layers in view">Erase / restore</button>
             )}
             {one && !one.locked && !one.text && (
-              <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer. Erase / restore can bring any of it back.">Cut out</button>
+              <>
+                <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer, free, on your device. Erase / restore can bring any of it back.">Cut out</button>
+                <button className="btn small" onClick={() => void cutOut(one, true)} disabled={!!busy} title="Higher-fidelity cutout for tricky edges. Uses studio credits, so try the standard one first.">Precise cutout</button>
+              </>
             )}
             <button
               className={'btn small' + (allFree ? ' active' : '')}
