@@ -25,6 +25,10 @@ interface Props {
   current: HTMLCanvasElement // current image (its alpha seeds the mask)
   display?: HTMLCanvasElement // what to show while painting, when the layer is drawn through effects
   context?: MaskContext
+  // Keeping the erasing separate from the image: start from this mask (its alpha is what shows)
+  // and hand the finished mask back, leaving the image itself untouched so it can be restored later.
+  seedMask?: HTMLCanvasElement | null
+  onApplyMask?: (mask: HTMLCanvasElement) => void
   onApply: (result: HTMLCanvasElement) => void
   onClose: () => void
 }
@@ -119,7 +123,7 @@ function wandSelect(img: ImageData, sx: number, sy: number, tol: number, contigu
   return out
 }
 
-export default function MaskTool({ original, current, display, context, onApply, onClose }: Props) {
+export default function MaskTool({ original, current, display, context, seedMask, onApplyMask, onApply, onClose }: Props) {
   const stageRef = useRef<HTMLDivElement>(null)
   const worldRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<HTMLCanvasElement>(null)
@@ -183,7 +187,7 @@ export default function MaskTool({ original, current, display, context, onApply,
     mask.width = base.width
     mask.height = base.height
     const mc = mask.getContext('2d')!
-    mc.drawImage(current, 0, 0, mask.width, mask.height)
+    mc.drawImage(seedMask || current, 0, 0, mask.width, mask.height)
     mc.globalCompositeOperation = 'source-in'
     mc.fillStyle = '#fff'
     mc.fillRect(0, 0, mask.width, mask.height)
@@ -631,11 +635,21 @@ export default function MaskTool({ original, current, display, context, onApply,
     mc.drawImage(initialMask.current!, 0, 0)
   })
 
+  const restoreAll = () => withHistory((mask) => {
+    const mc = mask.getContext('2d')!
+    mc.fillStyle = '#fff'
+    mc.fillRect(0, 0, mask.width, mask.height)
+  })
+
   // Painting happens at a working size so the brush stays responsive, but the result is applied to
   // the full-resolution original: erasing part of a picture should not shrink the rest of it.
   const apply = () => {
     const mask = maskRef.current
     if (!mask) return
+    if (onApplyMask) {
+      onApplyMask(cloneCanvas(mask))
+      return
+    }
     const out = document.createElement('canvas')
     out.width = original.width
     out.height = original.height
@@ -710,7 +724,8 @@ export default function MaskTool({ original, current, display, context, onApply,
             <button className="btn small" onClick={soften}>Soften</button>
             <button className="btn small" onClick={() => morph(false)}>Shrink</button>
             <button className="btn small" onClick={() => morph(true)}>Expand</button>
-            <button className="btn small" onClick={reset}>Reset</button>
+            <button className="btn small" onClick={reset} title="Back to how it was when you opened this">Reset</button>
+            {onApplyMask && <button className="btn small" onClick={restoreAll} title="Bring back everything that has been erased from this layer">Restore all</button>}
           </div>
         </div>
         {tool === 'brush' ? (
@@ -741,7 +756,9 @@ export default function MaskTool({ original, current, display, context, onApply,
             : wandLive
               ? 'Move the tolerance to grow or shrink that last tap; it updates as you drag. Tap again for the next area. '
               : `Tap a colour to ${mode} everything close to it, then adjust the tolerance to fit. On a phone, slide your finger to aim before lifting. `}
-          Edits run at {workWidth}px for speed; Apply writes them back onto the full {original.width} × {original.height}px image.
+          {onApplyMask
+            ? 'Nothing is removed for good: open this again any time and use Restore to paint erased parts back.'
+            : `Edits run at ${workWidth}px for speed; Apply writes them back onto the full ${original.width} × ${original.height}px image.`}
         </p>
       </div>
     </div>

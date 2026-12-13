@@ -39,7 +39,7 @@ async function pushNow(): Promise<void> {
   state.syncing = true
   emit()
   try {
-    await api('/api/userdata', { method: 'PUT', body: JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized() } }) })
+    await api('/api/userdata', { method: 'PUT', body: JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized(), canvasesDeleted: canvasStore.deleted() } }) })
     state.error = null
   } catch (e) {
     state.error = 'Sync failed. Changes are saved in this browser and will retry.'
@@ -63,7 +63,8 @@ async function startSync() {
     const remoteBoards: Board[] = Array.isArray(remote?.data?.boards) ? remote.data.boards : []
     boardStore.setAll(mergeBoards(boardStore.list(), remoteBoards))
     const remoteCanvases: CanvasDoc[] = Array.isArray(remote?.data?.canvases) ? remote.data.canvases : []
-    canvasStore.setAll(mergeCanvases(canvasStore.list(), remoteCanvases))
+    canvasStore.mergeDeleted(remote?.data?.canvasesDeleted)
+    canvasStore.setAll(mergeCanvases(canvasStore.list(), remoteCanvases, canvasStore.deleted()))
   } catch {
     /* keep local; pushes will retry */
   }
@@ -74,12 +75,14 @@ async function startSync() {
     u1()
     u2()
   }
+  canvasStore.setCloudSync(true)
   void pushNow()
 }
 
 function stopSync() {
   unsubscribe?.()
   unsubscribe = null
+  canvasStore.setCloudSync(false)
   window.clearTimeout(pushTimer)
 }
 
@@ -150,7 +153,7 @@ export async function signOut(): Promise<void> {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && dirty && state.user) {
-      const payload = new Blob([JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized() } })], { type: 'application/json' })
+      const payload = new Blob([JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized(), canvasesDeleted: canvasStore.deleted() } })], { type: 'application/json' })
       navigator.sendBeacon('/api/userdata', payload)
       dirty = false
     }

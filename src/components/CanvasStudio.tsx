@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { boardStore, type Board } from '../lib/boards'
 import { IDB_PREFIX, putBlob } from '../lib/blobstore'
-import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
+import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, type CanvasSaveState, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
 import { FONT_PX, TEXT_DEFAULTS, loadCustomFonts, renderTextPiece, type TextProps } from '../lib/textpiece'
 import { FX_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '../lib/piecefx'
 import MaskTool, { maskWorkSize, type MaskContext } from './MaskTool'
@@ -70,8 +70,32 @@ function toWidth(img: HTMLImageElement, w: number): HTMLCanvasElement {
   return c
 }
 
+// the piece's mask, when it has one that can be drawn (one kept on another device cannot)
+const maskOf = (p: { mask?: string }) => (p.mask && !isMissingSrc(p.mask) ? p.mask : undefined)
+
+// cut a canvas down to what a mask's alpha lets through
+async function applyMask(c: HTMLCanvasElement, mask?: string): Promise<HTMLCanvasElement> {
+  const m = mask ? await loadImage(mask) : null
+  if (!m) return c
+  const ctx = c.getContext('2d')!
+  ctx.globalCompositeOperation = 'destination-in'
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(m, 0, 0, c.width, c.height)
+  ctx.globalCompositeOperation = 'source-over'
+  return c
+}
+
+// CSS for showing an image through its mask; `fit` matches how the image itself is fitted
+function maskCss(mask: string | undefined, fit: '100% 100%' | 'contain'): React.CSSProperties {
+  if (!mask) return {}
+  const url = `url("${mask}")`
+  return { maskImage: url, WebkitMaskImage: url, maskSize: fit, WebkitMaskSize: fit, maskRepeat: 'no-repeat', WebkitMaskRepeat: 'no-repeat', maskPosition: 'center', WebkitMaskPosition: 'center' }
+}
+
 const FX_PREVIEW = 1200 // longest edge the on-screen effect preview is rendered at
 const newId = () => Math.random().toString(36).slice(2, 9)
+type Box = { x0: number; x1: number; y0: number; y1: number }
+type AlignMode = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom'
 type Handle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w'
 type Start = { x: number; y: number; scale: number; rotation: number; stretch: number }
 
@@ -118,16 +142,22 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const [fxUrls, setFxUrls] = useState<Record<string, { key: string; url: string }>>({}) // rendered effects, by piece
   const [fxBusy, setFxBusy] = useState(false)
   const [bgPicker, setBgPicker] = useState(false)
-  const [erasing, setErasing] = useState<null | { id: string; canvas: HTMLCanvasElement; display?: HTMLCanvasElement }>(null)
+  const [erasing, setErasing] = useState<null | { id: string; canvas: HTMLCanvasElement; display?: HTMLCanvasElement; mask: HTMLCanvasElement | null }>(null)
+  const [saveState, setSaveState] = useState<CanvasSaveState>(canvasStore.saveState())
+  useEffect(() => canvasStore.subscribe(() => setSaveState(canvasStore.saveState())), [])
   const [bgNatural, setBgNatural] = useState<{ w: number; h: number } | null>(null)
   const [view, setView] = useState({ z: 1, x: 0, y: 0 }) // artboard zoom and pan
   const pan = useRef<null | { x: number; y: number; vx: number; vy: number }>(null)
+  const [spaceHeld, setSpaceHeld] = useState(false) // hold space and drag anywhere to move around the canvas
+  const [panning, setPanning] = useState(false)
   const [picker, setPicker] = useState(false)
   const [menu, setMenu] = useState(false)
   const [help, setHelp] = useState(() => !toolIntroSeen('canvas'))
   const [busy, setBusy] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
-  const [snap, setSnap] = useState<{ v: boolean; h: boolean }>({ v: false, h: false })
+  // guide lines shown while a drag is snapped: their positions in canvas units
+  const [snap, setSnap] = useState<{ v: number | null; h: number | null }>({ v: null, h: null })
+  const [alignTo, setAlignTo] = useState<'selection' | 'canvas'>('selection') // what several layers line up against
   const [user, setUser] = useState<string | null>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const boardRef = useRef<HTMLDivElement>(null)
@@ -146,6 +176,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
     dist?: number
     angle?: number
     moved?: boolean
+    // moving: the selection's bounds at the start, and the lines it can snap to
+    box?: Box
+    snapX?: number[]
+    snapY?: number[]
   }>(null)
 
   useEffect(() => onAuthChange((s) => setUser(s.user)), [])
@@ -283,6 +317,62 @@ export default function CanvasStudio({ id, onClose }: Props) {
     return { x0: p.x - ex, x1: p.x + ex, y0: p.y - ey, y1: p.y + ey }
   }
 
+  const unionOf = (ps: CanvasPiece[]): Box | undefined => {
+    if (!ps.length) return undefined
+    const bs = ps.map(boundsOf)
+    return { x0: Math.min(...bs.map((b) => b.x0)), x1: Math.max(...bs.map((b) => b.x1)), y0: Math.min(...bs.map((b) => b.y0)), y1: Math.max(...bs.map((b) => b.y1)) }
+  }
+
+  // ---- align and distribute ----
+  // how far a box has to move to line up with a frame
+  const shiftTo = (b: Box, frame: Box, mode: AlignMode) => {
+    if (mode === 'left') return { dx: frame.x0 - b.x0, dy: 0 }
+    if (mode === 'right') return { dx: frame.x1 - b.x1, dy: 0 }
+    if (mode === 'hcenter') return { dx: (frame.x0 + frame.x1) / 2 - (b.x0 + b.x1) / 2, dy: 0 }
+    if (mode === 'top') return { dx: 0, dy: frame.y0 - b.y0 }
+    if (mode === 'bottom') return { dx: 0, dy: frame.y1 - b.y1 }
+    return { dx: 0, dy: (frame.y0 + frame.y1) / 2 - (b.y0 + b.y1) / 2 }
+  }
+  const commitMoves = (moves: Map<string, { dx: number; dy: number }>) => {
+    if (!doc || ![...moves.values()].some((m) => Math.abs(m.dx) > 0.01 || Math.abs(m.dy) > 0.01)) return
+    snapshot()
+    canvasStore.update(id, { pieces: doc.pieces.map((p) => (moves.has(p.id) ? { ...p, x: p.x + moves.get(p.id)!.dx, y: p.y + moves.get(p.id)!.dy } : p)) })
+  }
+  // One layer lines up with the canvas. Several line up with each other, or, against the canvas,
+  // move together as a group so their arrangement is kept.
+  const alignSel = (mode: AlignMode) => {
+    const ps = selPieces.filter((p) => !p.locked)
+    const all = unionOf(ps)
+    if (!all) return
+    const page: Box = { x0: 0, x1: CANVAS_W, y0: 0, y1: canvasH }
+    const moves = new Map<string, { dx: number; dy: number }>()
+    if (ps.length === 1 || alignTo === 'canvas') {
+      const m = shiftTo(all, page, mode)
+      ps.forEach((p) => moves.set(p.id, m))
+    } else {
+      ps.forEach((p) => moves.set(p.id, shiftTo(boundsOf(p), all, mode)))
+    }
+    commitMoves(moves)
+  }
+  // equal gaps between three or more layers; the two outermost stay where they are
+  const distributeSel = (axis: 'x' | 'y') => {
+    const ps = selPieces.filter((p) => !p.locked)
+    if (ps.length < 3) return
+    const lo = axis === 'x' ? 'x0' : 'y0'
+    const hi = axis === 'x' ? 'x1' : 'y1'
+    const items = ps.map((p) => ({ p, b: boundsOf(p) })).sort((a, b) => a.b[lo] + a.b[hi] - (b.b[lo] + b.b[hi]))
+    const span = Math.max(...items.map((i) => i.b[hi])) - Math.min(...items.map((i) => i.b[lo]))
+    const gap = (span - items.reduce((sum, i) => sum + (i.b[hi] - i.b[lo]), 0)) / (items.length - 1)
+    const moves = new Map<string, { dx: number; dy: number }>()
+    let at = Math.min(...items.map((i) => i.b[lo]))
+    for (const { p, b } of items) {
+      const d = at - b[lo]
+      moves.set(p.id, axis === 'x' ? { dx: d, dy: 0 } : { dx: 0, dy: d })
+      at += b[hi] - b[lo] + gap
+    }
+    commitMoves(moves)
+  }
+
   // ---- gestures ----
   const clientToCanvas = (cx: number, cy: number) => {
     const r = boardRef.current!.getBoundingClientRect()
@@ -304,8 +394,27 @@ export default function CanvasStudio({ id, onClose }: Props) {
     if (pointers.current.size === 1) {
       snapshot()
       const pt = clientToCanvas(e.clientX, e.clientY)
-      gesture.current = { kind: 'move', ids, px: pt.x, py: pt.y, starts: startsOf(ids) }
+      // lines worth snapping to: the canvas edges and centre, and the edges and centres of every
+      // layer that is staying put
+      const snapX = [0, CANVAS_W / 2, CANVAS_W]
+      const snapY = [0, canvasH / 2, canvasH]
+      for (const q of doc?.pieces || []) {
+        if (ids.includes(q.id)) continue
+        const b = boundsOf(q)
+        snapX.push(b.x0, (b.x0 + b.x1) / 2, b.x1)
+        snapY.push(b.y0, (b.y0 + b.y1) / 2, b.y1)
+      }
+      gesture.current = { kind: 'move', ids, px: pt.x, py: pt.y, starts: startsOf(ids), box: unionOf((doc?.pieces || []).filter((q) => ids.includes(q.id))), snapX, snapY }
     }
+  }
+
+  // runs before any layer or handle sees the press
+  const onStagePointerDownCapture = (e: React.PointerEvent) => {
+    if (!spaceHeld || (e.target as HTMLElement).closest('.layerstrip, .zoombar')) return
+    e.stopPropagation()
+    e.preventDefault()
+    pan.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y }
+    setPanning(true)
   }
 
   const onStagePointerDown = (e: React.PointerEvent) => {
@@ -371,15 +480,24 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (g.kind === 'move') {
         let dx = pt.x - g.px
         let dy = pt.y - g.py
-        if (g.ids.length === 1) {
-          // single piece snaps to the canvas centre lines
-          const st = g.starts.get(g.ids[0])!
-          const sv = Math.abs(st.x + dx - CANVAS_W / 2) < 14
-          const sh = Math.abs(st.y + dy - canvasH / 2) < 14
-          if (sv) dx = CANVAS_W / 2 - st.x
-          if (sh) dy = canvasH / 2 - st.y
-          setSnap({ v: sv, h: sh })
+        // The selection's edges and centre catch on the canvas and on other layers when they come
+        // within a few screen pixels; holding cmd/ctrl lets it move freely.
+        let gv: number | null = null
+        let gh: number | null = null
+        if (g.box && !e.metaKey && !e.ctrlKey) {
+          const reach = 7 / unit
+          const nearest = (points: number[], lines: number[]) => {
+            let best: { d: number; line: number } | null = null
+            for (const pnt of points) for (const line of lines) if (Math.abs(line - pnt) < reach && (!best || Math.abs(line - pnt) < Math.abs(best.d))) best = { d: line - pnt, line }
+            return best
+          }
+          const b = g.box
+          const sx = nearest([b.x0 + dx, (b.x0 + b.x1) / 2 + dx, b.x1 + dx], g.snapX || [])
+          const sy = nearest([b.y0 + dy, (b.y0 + b.y1) / 2 + dy, b.y1 + dy], g.snapY || [])
+          if (sx) { dx += sx.d; gv = sx.line }
+          if (sy) { dy += sy.d; gh = sy.line }
         }
+        if (gv !== snap.v || gh !== snap.h) setSnap({ v: gv, h: gh })
         updatePieces((p) => {
           const st = g.starts.get(p.id)
           return st ? { x: st.x + dx, y: st.y + dy } : null
@@ -429,11 +547,12 @@ export default function CanvasStudio({ id, onClose }: Props) {
 
   const endGesture = (e: React.PointerEvent) => {
     pan.current = null
+    if (panning) setPanning(false)
     pointers.current.delete(e.pointerId)
     if (pointers.current.size === 0 && gesture.current) {
       const g = gesture.current
       gesture.current = null
-      setSnap({ v: false, h: false })
+      setSnap({ v: null, h: null })
       if (g.kind === 'marquee') {
         const m = marquee
         setMarquee(null)
@@ -597,6 +716,40 @@ export default function CanvasStudio({ id, onClose }: Props) {
     canvasStore.update(id, { pieces })
   }
 
+  // ---- desktop: hold space to pan ----
+  // With space down, a drag moves the view wherever it starts, over a layer or a handle included,
+  // and nothing on the canvas is selected or moved.
+  const eraseOpen = !!erasing
+  useEffect(() => {
+    if (eraseOpen) return // the eraser has its own space-to-pan
+    const typing = (t: EventTarget | null) => {
+      const el = t as HTMLElement | null
+      if (!el || !el.tagName) return false
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) return true
+      return el.tagName === 'INPUT' && !['range', 'checkbox', 'color', 'file'].includes((el as HTMLInputElement).type)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || typing(e.target)) return
+      // space would otherwise scroll the page, or press whichever button was clicked last
+      e.preventDefault()
+      if (e.type === 'keydown' && !e.repeat) {
+        ;(document.activeElement as HTMLElement | null)?.blur?.()
+        setSpaceHeld(true)
+      }
+      if (e.type === 'keyup') setSpaceHeld(false)
+    }
+    const release = () => setSpaceHeld(false)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('keyup', onKey)
+    window.addEventListener('blur', release)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keyup', onKey)
+      window.removeEventListener('blur', release)
+      setSpaceHeld(false)
+    }
+  }, [eraseOpen])
+
   // ---- desktop: keyboard shortcuts ----
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -695,7 +848,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
         canvasStore.update(id, {
           pieces: cur.pieces.map((p) =>
             // the width follows the text so the letters keep their size as words are added or removed
-            p.id === pieceId ? { ...p, src, scale: (p.scale * c.width) / p.w, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40) } : p,
+            // (a mask painted on the old lettering no longer lines up with the new, so it goes)
+            p.id === pieceId ? { ...p, src, mask: undefined, scale: (p.scale * c.width) / p.w, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40) } : p,
           ),
         })
       } catch (e) {
@@ -789,11 +943,13 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const fxLive = useRef<Record<string, { key: string; url: string }>>({})
   const fxRun = useRef(0)
   const fxBases = useRef(new Map<string, Promise<HTMLCanvasElement | null>>())
-  const fxBase = (src: string) => {
-    let b = fxBases.current.get(src)
+  // the piece's image at preview size, with what has been erased taken out
+  const fxBase = (src: string, mask?: string) => {
+    const k = src + '|' + (mask || '')
+    let b = fxBases.current.get(k)
     if (!b) {
-      b = loadImage(src).then((im) => (im ? toWidth(im, Math.max(1, Math.round(im.naturalWidth * Math.min(1, FX_PREVIEW / Math.max(im.naturalWidth, im.naturalHeight))))) : null))
-      fxBases.current.set(src, b)
+      b = loadImage(src).then((im) => (im ? applyMask(toWidth(im, Math.max(1, Math.round(im.naturalWidth * Math.min(1, FX_PREVIEW / Math.max(im.naturalWidth, im.naturalHeight))))), mask) : null))
+      fxBases.current.set(k, b)
       if (fxBases.current.size > 24) fxBases.current.delete(fxBases.current.keys().next().value!)
     }
     return b
@@ -819,10 +975,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (dirty) publish()
       for (const p of pieces) {
         if (!hasFx(p.fx)) continue
-        const key = fxKey(p.src, p.fx, p.scale)
+        const key = fxKey(p.src + (maskOf(p) || ''), p.fx, p.scale)
         if (next[p.id]?.key === key) continue
         setFxBusy(true)
-        const base = await fxBase(p.src)
+        const base = await fxBase(p.src, maskOf(p))
         await new Promise((r) => setTimeout(r, 0)) // let the panel repaint between layers
         if (run !== fxRun.current) return
         if (!base) continue
@@ -845,7 +1001,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
   useEffect(() => () => Object.values(fxLive.current).forEach((v) => URL.revokeObjectURL(v.url)), [])
 
   // what a piece looks like right now: through its effects once they have rendered
-  const shownSrc = (p: CanvasPiece) => (hasFx(p.fx) && fxUrls[p.id] ? fxUrls[p.id].url : p.src)
+  const fxShown = (p: CanvasPiece) => hasFx(p.fx) && !!fxUrls[p.id]
+  const shownSrc = (p: CanvasPiece) => (fxShown(p) ? fxUrls[p.id].url : p.src)
+  // the plain image is shown through its mask; an effect render already has the mask in it
+  const shownMask = (p: CanvasPiece, fit: '100% 100%' | 'contain' = '100% 100%') => (fxShown(p) ? {} : maskCss(maskOf(p), fit))
 
   const fxSession = useRef(0)
   const fxCommit = useRef(0)
@@ -877,15 +1036,25 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const openErase = async (p: CanvasPiece) => {
     setBusy('Opening…')
     const im = await loadImage(p.src)
-    // a layer with effects is painted as it looks on the canvas; the erasing lands on its source
-    const fxUrl = hasFx(p.fx) ? fxUrls[p.id]?.url : undefined
-    const shown = fxUrl ? await loadImage(fxUrl) : null
-    setBusy(null)
+    const m = maskOf(p) ? await loadImage(maskOf(p)!) : null
     if (!im) {
+      setBusy(null)
       say('Could not open that piece for erasing')
       return
     }
-    setErasing({ id: p.id, canvas: toCanvas(im), display: shown ? toCanvas(shown) : undefined })
+    // A layer with effects is painted as it looks on the canvas. The effects are run on the whole
+    // image, erased parts included, so there is something to see when they are restored.
+    let display: HTMLCanvasElement | undefined
+    if (hasFx(p.fx)) {
+      await new Promise((r) => setTimeout(r, 30)) // let "Opening…" show first
+      try {
+        display = applyFx(toWidth(im, Math.max(1, Math.round(im.naturalWidth * Math.min(1, FX_PREVIEW / Math.max(im.naturalWidth, im.naturalHeight))))), p.fx, fxRefWidth(p.scale))
+      } catch {
+        /* fall back to the plain image */
+      }
+    }
+    setBusy(null)
+    setErasing({ id: p.id, canvas: toCanvas(im), display, mask: m ? toCanvas(m) : null })
   }
 
   // Free on-device cutout, the same one the image editor uses. The model traces the outline at a
@@ -895,7 +1064,6 @@ export default function CanvasStudio({ id, onClose }: Props) {
     try {
       const im = (p.hi ? await loadImage(p.hi) : null) || (await loadImage(p.src))
       if (!im) throw new Error('the image would not load')
-      const full = toWidth(im, Math.round(im.naturalWidth * Math.min(1, 2600 / Math.max(im.naturalWidth, im.naturalHeight))))
       const small = toWidth(im, Math.round(im.naturalWidth * Math.min(1, 2400 / Math.max(im.naturalWidth, im.naturalHeight))))
       const input: Blob = await new Promise((r, j) => small.toBlob((b) => (b ? r(b) : j(new Error('encode failed'))), 'image/png'))
       const { removeBackground } = await import('@imgly/background-removal')
@@ -907,18 +1075,25 @@ export default function CanvasStudio({ id, onClose }: Props) {
         },
       })
       const url = URL.createObjectURL(out)
-      const mask = await loadImage(url)
+      const cut = await loadImage(url)
       URL.revokeObjectURL(url)
-      if (!mask) throw new Error('the cutout came back empty')
-      const ctx = full.getContext('2d')!
-      ctx.globalCompositeOperation = 'destination-in'
-      ctx.imageSmoothingQuality = 'high'
-      ctx.drawImage(mask, 0, 0, full.width, full.height)
+      if (!cut) throw new Error('the cutout came back empty')
+      // Kept as the layer's mask, not cut into the image: anything the cutout took by mistake
+      // can be painted back with Erase / restore. It joins whatever was already erased.
+      const mask = document.createElement('canvas')
+      mask.width = cut.naturalWidth
+      mask.height = cut.naturalHeight
+      const ctx = mask.getContext('2d')!
+      ctx.drawImage(cut, 0, 0)
+      ctx.globalCompositeOperation = 'source-in'
+      ctx.fillStyle = '#fff'
+      ctx.fillRect(0, 0, mask.width, mask.height)
       ctx.globalCompositeOperation = 'source-over'
+      await applyMask(mask, maskOf(p))
       const cur = canvasStore.get(id)
       if (!cur) return
       snapshot()
-      canvasStore.update(id, { pieces: cur.pieces.map((x) => (x.id === p.id ? { ...x, src: full.toDataURL('image/png'), hi: undefined, w: full.width, h: full.height } : x)) })
+      canvasStore.update(id, { pieces: cur.pieces.map((x) => (x.id === p.id ? { ...x, mask: mask.toDataURL('image/png') } : x)) })
     } catch (e) {
       const msg = (e as Error).message
       say(/MIME type|dynamically imported|Importing a module/i.test(msg) ? 'The app updated in the background. Reload the page to use the cutout.' : 'Cutout failed: ' + msg)
@@ -977,8 +1152,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (hasFx(p.fx)) {
         // run the effects again at the size this export shows the piece, so dots and grain are
         // drawn sharp rather than enlarged from the on-screen preview
-        const base = toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx))))
+        const base = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), maskOf(p))
         drawSrc = applyFx(base, p.fx, fxRefWidth(p.scale))
+      } else if (maskOf(p)) {
+        // erased parts are left out; the image itself still has them
+        drawSrc = await applyMask(toWidth(img, Math.max(1, Math.min(img.naturalWidth, Math.max(64, Math.round(wpx))))), maskOf(p))
       }
       ctx.imageSmoothingQuality = 'high'
       ctx.save()
@@ -1166,7 +1344,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
     const frame: React.CSSProperties = { left: cx - p.x * u, top: cy - p.y * u, width: CANVAS_W * u, height: canvasH * u }
     const layer = (q: CanvasPiece) => (
       <div key={q.id} className="piece" style={pieceStyle(q, u)}>
-        <img src={shownSrc(q)} alt="" draggable={false} />
+        <img src={shownSrc(q)} alt="" draggable={false} style={shownMask(q)} />
       </div>
     )
     const bgImg = bgUrl ? bgImgStyle(CANVAS_W * u, canvasH * u) : null
@@ -1199,13 +1377,15 @@ export default function CanvasStudio({ id, onClose }: Props) {
         <button className="btn small" onClick={() => setMenu(true)}>☰</button>
         <button className="btn small" onClick={() => setHelp(true)} aria-label="How Canvas works" title="How Canvas works">?</button>
         <span style={{ flex: 1 }} />
+        <span className={'save-state' + (saveState === 'error' ? ' bad' : '')} title={SAVE_STATES[saveState].title}>{SAVE_STATES[saveState].label}</span>
         <button className="btn small" onClick={undo} disabled={!history.current.length} aria-label="Undo">↩</button>
         <button className="btn small" onClick={redo} disabled={!future.current.length} aria-label="Redo">↪</button>
         <button className="btn primary" onClick={exportImage} disabled={!!busy}>{isTouch() ? 'Save' : 'Download'}</button>
       </div>
       <div
-        className="stage canvas-stage"
+        className={'stage canvas-stage' + (spaceHeld ? ' space-pan' : '') + (panning ? ' panning' : '')}
         ref={stageRef}
+        onPointerDownCapture={onStagePointerDownCapture}
         style={{ touchAction: 'none', overflow: 'hidden', background: '#2a2925' }}
         onPointerDown={onStagePointerDown}
         onPointerMove={onPointerMove}
@@ -1215,8 +1395,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
         {busy && <div className="busy-pill" style={{ position: 'absolute', zIndex: 5 }}>{busy}</div>}
         <div className="artboard" ref={boardRef} style={{ width: boardW, height: boardH, transform: `translate(${view.x}px, ${view.y}px)`, ...bgStyle }}>
           {bgUrl && bgImgStyle() && <img className="artboard-bg" src={bgUrl} alt="" draggable={false} style={bgImgStyle()!} />}
-          {snap.v && <div className="guide gv" />}
-          {snap.h && <div className="guide gh" />}
+          {snap.v !== null && <div className="guide gv" style={{ left: snap.v * unit }} />}
+          {snap.h !== null && <div className="guide gh" style={{ top: snap.h * unit }} />}
           {marquee && (
             <div
               className="marquee"
@@ -1239,7 +1419,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
               {isMissingSrc(p.src) ? (
                 <span className="piece-missing">This image is stored on the device it was added from</span>
               ) : (
-                <img src={shownSrc(p)} alt={p.title || ''} draggable={false} />
+                <img src={shownSrc(p)} alt={p.title || ''} draggable={false} style={shownMask(p)} />
               )}
             </div>
           ))}
@@ -1265,7 +1445,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
                   onClick={(e) => setSelected(e.shiftKey ? (selSet.has(p.id) ? selected.filter((x) => x !== p.id) : [...selected, p.id]) : [p.id])}
                   title={p.title || 'Layer'}
                 >
-                  {!isMissingSrc(p.src) && <img src={shownSrc(p)} alt="" draggable={false} />}
+                  {!isMissingSrc(p.src) && <img src={shownSrc(p)} alt="" draggable={false} style={shownMask(p, 'contain')} />}
                   <span className="layerlock" onClick={(e) => { e.stopPropagation(); toggleLock(p.id) }} title={p.locked ? 'Unlock this layer' : 'Lock this layer'}>
                     {p.locked ? '🔒' : '🔓'}
                   </span>
@@ -1347,7 +1527,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           </select>
           <button className="btn small" onClick={saveToEdits} disabled={!!busy || !doc.pieces.length}>Save to Edits</button>
         </div>
-        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · shift+drag a corner stretches · double-click text to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
+        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it or hold space and drag anywhere to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · layers snap to each other and the canvas as you drag (hold ⌘ to turn that off) · shift+drag a corner stretches · double-click text to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
         {selPieces.length > 0 && (
           <div className="chips" style={{ margin: '6px 0 0' }}>
             <span className="faint" style={{ fontSize: 11, alignSelf: 'center', flex: '0 0 auto' }}>
@@ -1385,10 +1565,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
               {selPieces.length > 1 ? `Effects on ${selPieces.length} layers` : 'Effects'}
             </button>
             {one && !one.locked && (
-              <button className="btn small" onClick={() => void openErase(one)} disabled={!!busy} title="Paint parts of this layer away, with the other layers in view">Erase</button>
+              <button className="btn small" onClick={() => void openErase(one)} disabled={!!busy} title="Paint parts of this layer away, or paint erased parts back, with the other layers in view">Erase / restore</button>
             )}
             {one && !one.locked && !one.text && (
-              <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer">Cut out</button>
+              <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer. Erase / restore can bring any of it back.">Cut out</button>
             )}
             <button
               className={'btn small' + (allFree ? ' active' : '')}
@@ -1400,6 +1580,28 @@ export default function CanvasStudio({ id, onClose }: Props) {
             {anyStretched && (
               <button className="btn small" onClick={() => mutateSel(() => ({ stretch: undefined }))} title="Undo any stretching and return to the original proportions">Reset proportions</button>
             )}
+            <div className="align-tools">
+              <span className="label" style={{ margin: 0 }}>{selPieces.length === 1 ? 'Align on canvas' : 'Align'}</span>
+              {selPieces.length > 1 && (
+                <div className="seg">
+                  <button type="button" className={alignTo === 'selection' ? 'active' : ''} onClick={() => setAlignTo('selection')} title="Line the selected layers up with each other">to each other</button>
+                  <button type="button" className={alignTo === 'canvas' ? 'active' : ''} onClick={() => setAlignTo('canvas')} title="Move the selected layers together, as a group, against the canvas">on canvas</button>
+                </div>
+              )}
+              <div className="align-row">
+                {ALIGN_MODES.map((m) => (
+                  <button key={m.mode} type="button" className="align-btn" onClick={() => alignSel(m.mode)} title={m.label} aria-label={m.label}>
+                    <AlignIcon mode={m.mode} />
+                  </button>
+                ))}
+              </div>
+              {selPieces.length > 2 && (
+                <div className="align-row">
+                  <button type="button" className="btn small" onClick={() => distributeSel('x')} title="Equal gaps between the layers, left to right">Space across</button>
+                  <button type="button" className="btn small" onClick={() => distributeSel('y')} title="Equal gaps between the layers, top to bottom">Space down</button>
+                </div>
+              )}
+            </div>
             <button className="btn small" onClick={() => mutateSel((p) => ({ flipH: !p.flipH }))}>Flip</button>
             <button className="btn small" onClick={() => mutateSel(() => ({ rotation: 0 }))}>Straighten</button>
             <button className="btn small" onClick={duplicateSel}>Duplicate</button>
@@ -1428,16 +1630,12 @@ export default function CanvasStudio({ id, onClose }: Props) {
           current={erasing.canvas}
           display={erasing.display}
           context={eraseContext()}
-          onApply={(c) => {
+          seedMask={erasing.mask}
+          onApply={() => setErasing(null)}
+          onApplyMask={(mask) => {
             snapshot()
             const cur = canvasStore.get(id)
-            if (cur) {
-              canvasStore.update(id, {
-                pieces: cur.pieces.map((p) =>
-                  p.id === erasing.id ? { ...p, src: c.toDataURL('image/png'), hi: undefined, w: c.width, h: c.height } : p,
-                ),
-              })
-            }
+            if (cur) canvasStore.update(id, { pieces: cur.pieces.map((p) => (p.id === erasing.id ? { ...p, mask: mask.toDataURL('image/png') } : p)) })
             setErasing(null)
           }}
           onClose={() => setErasing(null)}
@@ -1467,6 +1665,42 @@ export default function CanvasStudio({ id, onClose }: Props) {
       )}
       {toast && <div className="toast">{toast}</div>}
     </div>
+  )
+}
+
+const SAVE_STATES: Record<CanvasSaveState, { label: string; title: string }> = {
+  local: { label: 'Saved in this browser', title: 'This canvas is kept in this browser only. Sign in to save your canvases to your account and open them on any device.' },
+  saving: { label: 'Saving to your account…', title: 'Copying this canvas and its images to your account.' },
+  saved: { label: 'Saved to your account', title: 'This canvas and its images are on your account. Sign in on any device to keep working on it.' },
+  error: { label: 'Not fully saved to your account', title: 'Some images could not be copied to your account yet. They are safe in this browser, and it will try again shortly.' },
+}
+
+const ALIGN_MODES: { mode: AlignMode; label: string }[] = [
+  { mode: 'left', label: 'Align left edges' },
+  { mode: 'hcenter', label: 'Centre left to right' },
+  { mode: 'right', label: 'Align right edges' },
+  { mode: 'top', label: 'Align top edges' },
+  { mode: 'vcenter', label: 'Centre top to bottom' },
+  { mode: 'bottom', label: 'Align bottom edges' },
+]
+
+// a line to align against and two bars of different lengths lined up on it
+function AlignIcon({ mode }: { mode: AlignMode }) {
+  const vertical = mode === 'top' || mode === 'vcenter' || mode === 'bottom' // bars hang from a horizontal line
+  const at = mode === 'left' || mode === 'top' ? 0 : mode === 'right' || mode === 'bottom' ? 2 : 1 // start, middle, end
+  const line = at === 0 ? 2.5 : at === 2 ? 17.5 : 10
+  const bar = (offset: number, len: number) => {
+    const start = at === 0 ? 4.5 : at === 2 ? 15.5 - len : 10 - len / 2
+    return vertical ? <rect x={offset} y={start} width={4} height={len} rx={0.8} /> : <rect x={start} y={offset} width={len} height={4} rx={0.8} />
+  }
+  return (
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+      {vertical ? <rect x={1} y={line - 0.6} width={18} height={1.2} /> : <rect x={line - 0.6} y={1} width={1.2} height={18} />}
+      <g fill="currentColor">
+        {bar(4.5, 11)}
+        {bar(11.5, 6.5)}
+      </g>
+    </svg>
   )
 }
 
@@ -1523,7 +1757,12 @@ function CanvasMenu({ currentId, onClose, onOpen }: { currentId: string; onClose
       <div className="backdrop" style={{ zIndex: 75 }} onClick={onClose} />
       <div className="pop picker-pop">
         <span className="label">Your canvases</span>
-        <p className="faint" style={{ fontSize: 12, margin: '2px 0 8px' }}>Canvases save automatically as you work. Reopen any of them here to keep editing or export again.</p>
+        <p className="faint" style={{ fontSize: 12, margin: '2px 0 8px' }}>
+          Canvases save automatically as you work. Reopen any of them here to keep editing or export again.{' '}
+          {canvasStore.saveState() === 'local'
+            ? 'They are kept in this browser; sign in to save them to your account and open them on any device.'
+            : 'They are saved to your account, so they are here on any device you sign in on.'}
+        </p>
         <div className="list">
           {docs.map((d) => (
             <button key={d.id} onClick={() => onOpen(d.id)}>

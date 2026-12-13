@@ -1,6 +1,7 @@
 import type { TextProps } from './textpiece'
 import type { PieceFx } from './piecefx'
-import { IDB_PREFIX, deleteBlob, listKeys, putBlob, resolveRef } from './blobstore'
+import { IDB_PREFIX, deleteBlob, getBlob, listKeys, putBlob, resolveRef } from './blobstore'
+import { uploadEdit } from './api'
 
 // Blend modes shared by the preview (CSS mix-blend-mode) and the export (canvas compositing);
 // the names line up in both, so what you see on the artboard is what gets rendered.
@@ -49,7 +50,15 @@ export interface CanvasPiece {
   stretch?: number // height multiplier on top of the natural aspect; 1 (or unset) is undistorted
   freeAspect?: boolean // aspect unlocked: corner and edge handles resize width and height separately
   fx?: PieceFx // print effects, kept as a recipe so they stay editable and export at full resolution
+  // What has been erased, as an image whose alpha says what still shows. The source is never cut
+  // into, so erased parts can be painted back at any time.
+  mask?: string
+  cloud?: CloudCopy // a copy of the source on the signed-in account, so the canvas opens on other devices
+  maskCloud?: CloudCopy
 }
+
+// `for` names the stored image the copy was made from; a copy made for an older image is ignored
+export interface CloudCopy { for: string; url: string }
 
 // on-canvas size of a piece, in canvas units
 export function pieceSize(p: Pick<CanvasPiece, 'scale' | 'w' | 'h' | 'stretch'>): { w: number; h: number } {
@@ -84,6 +93,21 @@ function load(): CanvasDoc[] {
 
 let docs = load()
 
+// Canvases that were deleted, and when. Without this a canvas deleted here would come back from
+// any other device that still had it the next time the two synced.
+const GONE_KEY = 'open-collections:canvases-deleted:v1'
+let gone: Record<string, number> = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(GONE_KEY) || '{}')
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
+  } catch {
+    return {}
+  }
+})()
+function saveGone() {
+  try { localStorage.setItem(GONE_KEY, JSON.stringify(gone)) } catch { /* it is only a hint for syncing */ }
+}
+
 // ---- where the pixels of a piece are kept ----
 // A piece brought in from your device (or erased, or cut out) carries its image as a data: URL.
 // Those run to megabytes each, and the canvas record lives in localStorage, which holds about
@@ -93,15 +117,26 @@ let docs = load()
 // written to localStorage and to the account is a short `idb:<key>` reference.
 const INLINE_MAX = 150_000 // characters; smaller images stay inline, so they still travel with the account
 const PIECE_KEY = 'cpiece-'
-const refOf = new Map<string, string>() // object URL in memory → the reference stored for it
+const refOf = new Map<string, string>() // image URL in memory → the reference stored for it
 let persistError: string | null = null
 let persistTimer = 0
+
+// the two images a piece carries, each with the field that records its copy on the account
+const IMAGES = [['src', 'cloud'], ['mask', 'maskCloud']] as const
+const imagesOf = (p: CanvasPiece) => [p.src, p.mask].filter((v): v is string => !!v)
 
 const needsStoring = (src: string) => src.startsWith('data:') && src.length > INLINE_MAX
 export const isMissingSrc = (src: string) => src.startsWith(IDB_PREFIX) // its bytes are not in this browser
 
 function serialized(): CanvasDoc[] {
-  return docs.map((d) => ({ ...d, pieces: d.pieces.map((p) => (refOf.has(p.src) ? { ...p, src: refOf.get(p.src)! } : p)) }))
+  return docs.map((d) => ({
+    ...d,
+    pieces: d.pieces.map((p) => {
+      const src = refOf.get(p.src)
+      const mask = p.mask ? refOf.get(p.mask) : undefined
+      return src || mask ? { ...p, ...(src ? { src } : {}), ...(mask ? { mask } : {}) } : p
+    }),
+  }))
 }
 
 function save() {
@@ -111,7 +146,7 @@ function save() {
   } catch (e) {
     console.warn('canvas save failed', e)
     // an image still on its way to IndexedDB is expected not to fit; the save that follows it will
-    if (docs.some((d) => d.pieces.some((p) => needsStoring(p.src)))) return
+    if (docs.some((d) => d.pieces.some((p) => imagesOf(p).some(needsStoring)))) return
     const quota = e instanceof DOMException && (e.name === 'QuotaExceededError' || e.code === 22)
     persistError = quota
       ? 'This browser’s storage for the site is full, so the latest canvas changes were not kept. Delete a canvas you no longer need.'
@@ -130,13 +165,18 @@ function commit() {
   schedulePersist()
 }
 
-// swap one source for another wherever it is still in use
-function swapSrc(from: string, to: string): boolean {
+// swap one image for another wherever it is still in use. `stamp` marks the canvas as changed,
+// for swaps that alter what is stored (and so must win when two devices' copies are merged).
+function swapImage(from: string, to: string, stamp = false): boolean {
   let touched = false
   docs = docs.map((d) => {
-    if (!d.pieces.some((p) => p.src === from)) return d
+    if (!d.pieces.some((p) => p.src === from || p.mask === from)) return d
     touched = true
-    return { ...d, pieces: d.pieces.map((p) => (p.src === from ? { ...p, src: to } : p)) }
+    return {
+      ...d,
+      ...(stamp ? { updatedAt: Date.now() } : {}),
+      pieces: d.pieces.map((p) => (p.src === from || p.mask === from ? { ...p, src: p.src === from ? to : p.src, mask: p.mask === from ? to : p.mask } : p)),
+    }
   })
   return touched
 }
@@ -154,7 +194,7 @@ async function persistPieces() {
   persisting = true
   try {
     const pending = new Set<string>()
-    for (const d of docs) for (const p of d.pieces) if (needsStoring(p.src)) pending.add(p.src)
+    for (const d of docs) for (const p of d.pieces) for (const v of imagesOf(p)) if (needsStoring(v)) pending.add(v)
     let touched = false
     for (const src of pending) {
       try {
@@ -164,36 +204,153 @@ async function persistPieces() {
         const url = await resolveRef(IDB_PREFIX + key)
         if (!url) continue
         refOf.set(url, IDB_PREFIX + key)
-        if (swapSrc(src, url)) touched = true
+        if (swapImage(src, url, true)) touched = true
       } catch (e) {
         console.warn('could not store a canvas image', e)
       }
     }
     if (touched || pending.size) {
       save()
-      if (touched) notify()
+      notify()
     }
   } finally {
     persisting = false
   }
+  scheduleUpload()
 }
 
-// Turn stored references back into images. A reference whose bytes are not here (the canvas came
-// from another device through the account) is left as it is, and the canvas shows a placeholder;
-// lettering is simply set again from its settings.
+// ---- copies on the account ----
+// Signed in, every image a canvas keeps in this browser is also uploaded once, and the canvas
+// records where. Another device has no local bytes for it and loads that copy instead, so a
+// project can be picked up anywhere. The original stays here at full size.
+let cloudOn = false
+let cloudBusy = false
+let cloudError: string | null = null
+let cloudRetryAt = 0
+let cloudBackoff = 60_000
+let uploadTimer = 0
+// Uploads wait for a lull in the editing. A layer's mask is rewritten every time it is erased or
+// restored, and sending each version would spend the account's daily upload allowance on images
+// that are replaced a minute later.
+function scheduleUpload(delay = 12_000) {
+  if (typeof window === 'undefined' || !cloudOn) return
+  window.clearTimeout(uploadTimer)
+  uploadTimer = window.setTimeout(() => void uploadPieces(), delay)
+}
+const UPLOAD_MAX = 3_900_000 // the platform refuses request bodies over 4.5 MB
+
+// images held here that have no copy on the account yet
+function awaitingUpload(): string[] {
+  const refs = new Set<string>()
+  for (const d of docs) {
+    for (const p of d.pieces) {
+      for (const [field, copy] of IMAGES) {
+        const ref = p[field] ? refOf.get(p[field]!) : undefined
+        if (ref && p[copy]?.for !== ref) refs.add(ref)
+      }
+    }
+  }
+  return [...refs]
+}
+
+// An image too large to send is first re-encoded (WebP keeps transparency at a fraction of the
+// size) and only then scaled down, a little at a time, until it fits.
+async function fitForUpload(blob: Blob): Promise<{ blob: Blob; mime: string }> {
+  const ok = (b: Blob | null): b is Blob => !!b && b.size <= UPLOAD_MAX && /^image\/(png|jpeg|webp)$/.test(b.type)
+  if (ok(blob)) return { blob, mime: blob.type }
+  const bmp = await createImageBitmap(blob)
+  try {
+    for (let k = 1; k > 0.2; k *= 0.85) {
+      const c = document.createElement('canvas')
+      c.width = Math.max(1, Math.round(bmp.width * k))
+      c.height = Math.max(1, Math.round(bmp.height * k))
+      const ctx = c.getContext('2d')!
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(bmp, 0, 0, c.width, c.height)
+      for (const [mime, q] of [['image/webp', 0.92], ['image/png', 1]] as const) {
+        const out: Blob | null = await new Promise((r) => c.toBlob(r, mime, q))
+        if (ok(out)) return { blob: out, mime: out.type }
+      }
+    }
+  } finally {
+    bmp.close()
+  }
+  throw new Error('an image is too large to save to the account')
+}
+
+async function uploadPieces() {
+  if (!cloudOn || cloudBusy || Date.now() < cloudRetryAt) return
+  const refs = awaitingUpload()
+  if (!refs.length) return
+  cloudBusy = true
+  notify()
+  try {
+    for (const ref of refs) {
+      const blob = await getBlob(ref.slice(IDB_PREFIX.length))
+      if (!blob) continue
+      const fitted = await fitForUpload(blob)
+      const url = await uploadEdit(fitted.blob, fitted.mime)
+      if (!cloudOn) return // signed out meanwhile
+      docs = docs.map((d) => {
+        let hit = false
+        const pieces = d.pieces.map((p) => {
+          let next = p
+          for (const [field, copy] of IMAGES) {
+            if (p[field] && refOf.get(p[field]!) === ref && p[copy]?.for !== ref) next = { ...next, [copy]: { for: ref, url } }
+          }
+          if (next !== p) hit = true
+          return next
+        })
+        return hit ? { ...d, pieces, updatedAt: Date.now() } : d
+      })
+      save()
+      notify()
+    }
+    cloudError = null
+    cloudBackoff = 60_000
+  } catch (e) {
+    console.warn('could not save a canvas image to the account', e)
+    cloudError = (e as Error).message || 'upload failed'
+    // try again later, less and less often (a daily limit will not lift in a minute)
+    cloudRetryAt = Date.now() + cloudBackoff
+    scheduleUpload(cloudBackoff + 1000)
+    cloudBackoff = Math.min(cloudBackoff * 2, 30 * 60_000)
+  } finally {
+    cloudBusy = false
+    notify()
+  }
+}
+
+export type CanvasSaveState = 'local' | 'saving' | 'saved' | 'error'
+// where the open canvases stand: only in this browser, on their way to the account, or there
+function saveState(): CanvasSaveState {
+  if (!cloudOn) return 'local'
+  if (cloudBusy || docs.some((d) => d.pieces.some((p) => imagesOf(p).some(needsStoring)))) return 'saving'
+  if (awaitingUpload().length) return cloudError ? 'error' : 'saving'
+  return 'saved'
+}
+
+// Turn stored references back into images. A reference whose bytes are not in this browser (the
+// canvas came from another device through the account) loads the account's copy; without one it
+// is left as it is and the canvas shows a placeholder. Lettering is simply set again.
 let hydrating = false
 async function hydrate() {
   if (hydrating) return
   hydrating = true
   try {
     const refs = new Set<string>()
-    for (const d of docs) for (const p of d.pieces) if (isMissingSrc(p.src)) refs.add(p.src)
+    for (const d of docs) for (const p of d.pieces) for (const v of imagesOf(p)) if (isMissingSrc(v)) refs.add(v)
     let touched = false
     for (const ref of refs) {
-      const url = await resolveRef(ref)
+      const local = await resolveRef(ref)
+      let copy: string | undefined
+      if (!local) {
+        for (const d of docs) for (const p of d.pieces) for (const [field, c] of IMAGES) if (p[field] === ref && p[c]?.for === ref) copy = p[c]!.url
+      }
+      const url = local || copy
       if (url) {
-        refOf.set(url, ref)
-        if (swapSrc(ref, url)) touched = true
+        refOf.set(url, ref) // still written back as the same reference, copy and all
+        if (swapImage(ref, url)) touched = true
         continue
       }
       for (const d of docs) {
@@ -202,7 +359,7 @@ async function hydrate() {
           try {
             const { renderTextPiece } = await import('./textpiece')
             const c = await renderTextPiece(p.text)
-            if (swapSrc(ref, c.toDataURL('image/png'))) touched = true
+            if (swapImage(ref, c.toDataURL('image/png'))) touched = true
           } catch {
             /* left as a placeholder */
           }
@@ -219,11 +376,11 @@ async function hydrate() {
   }
 }
 
-// Images no canvas points at any more (a piece was removed, or erased into a newer version) are
-// cleared out once they are a couple of days old, well after any undo that could want them back.
+// Images no canvas points at any more (a piece was removed, or its mask repainted) are cleared
+// out once they are a couple of days old, well after any undo that could want them back.
 async function sweep() {
   const used = new Set<string>()
-  for (const d of serialized()) for (const p of d.pieces) if (isMissingSrc(p.src)) used.add(p.src.slice(IDB_PREFIX.length))
+  for (const d of serialized()) for (const p of d.pieces) for (const v of imagesOf(p)) if (isMissingSrc(v)) used.add(v.slice(IDB_PREFIX.length))
   const cutoff = Date.now() - 2 * 24 * 3600 * 1000
   for (const key of await listKeys()) {
     if (!key.startsWith(PIECE_KEY) || used.has(key)) continue
@@ -233,6 +390,10 @@ async function sweep() {
 }
 
 if (typeof window !== 'undefined') {
+  // leaving the page: send what is waiting rather than hold it for the lull
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && cloudOn && awaitingUpload().length) scheduleUpload(0)
+  })
   void hydrate().then(() => {
     schedulePersist() // canvases saved before this, with their images still inline
     window.setTimeout(() => void sweep(), 8000)
@@ -263,7 +424,18 @@ export const canvasStore = {
   },
   remove(id: string) {
     docs = docs.filter((x) => x.id !== id)
+    gone = { ...gone, [id]: Date.now() }
+    saveGone()
     commit()
+  },
+  deleted: (): Record<string, number> => gone,
+  // take on the deletions another device recorded
+  mergeDeleted(remote: Record<string, number> | null | undefined) {
+    if (!remote || typeof remote !== 'object') return
+    const next = { ...gone }
+    for (const [k, t] of Object.entries(remote)) if (typeof t === 'number' && t > (next[k] || 0)) next[k] = t
+    gone = next
+    saveGone()
   },
   setAll(next: CanvasDoc[]) {
     docs = next
@@ -273,6 +445,16 @@ export const canvasStore = {
   // the form that is stored and synced: image references instead of this page's object URLs
   serialized,
   lastPersistError: () => persistError,
+  // called on sign-in and sign-out: while on, images are copied to the account as they are added
+  setCloudSync(on: boolean) {
+    cloudOn = on
+    cloudRetryAt = 0
+    cloudBackoff = 60_000
+    window.clearTimeout(uploadTimer)
+    if (on) scheduleUpload(1500) // what is already here goes up straight away
+    notify()
+  },
+  saveState,
   subscribe(fn: Listener): () => void {
     listeners.add(fn)
     return () => listeners.delete(fn)
@@ -296,10 +478,11 @@ export function lastCanvasId(): string | null {
 }
 
 // union-merge for cloud sync (same strategy as boards)
-export function mergeCanvases(a: CanvasDoc[], b: CanvasDoc[]): CanvasDoc[] {
+export function mergeCanvases(a: CanvasDoc[], b: CanvasDoc[], deleted: Record<string, number> = {}): CanvasDoc[] {
   const byId = new Map<string, CanvasDoc>()
   for (const src of [a, b]) {
     for (const d of src) {
+      if ((deleted[d.id] || 0) >= d.updatedAt) continue // deleted after it was last changed
       const cur = byId.get(d.id)
       if (!cur || d.updatedAt > cur.updatedAt) byId.set(d.id, d)
     }

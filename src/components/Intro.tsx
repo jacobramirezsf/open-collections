@@ -94,7 +94,7 @@ const TOOL_INTROS: Record<ToolIntroKind, { title: string; lead: string; points: 
     lead: 'A page for putting images together: a collage, a poster, a design on a shirt. It starts empty and you add pieces to it.',
     points: [
       ['Add pieces.', '“+ Add image” brings in anything from your Edits and boards, or a file from your device. “+ Add text” sets type on the canvas as you write it: typefaces (or a font file of your own), outline, shadow, curved and stacked shapes.'],
-      ['Arrange them.', 'Drag a piece to move it. Pinch, or drag a corner, to resize; use the round handle to rotate. Unlock a piece’s aspect to stretch it. The strip of thumbnails sets which piece sits in front.'],
+      ['Arrange them.', 'Drag a piece to move it. Pinch, or drag a corner, to resize; use the round handle to rotate. Unlock a piece’s aspect to stretch it. Pieces snap to each other and to the canvas as you drag, and the Align buttons centre a piece or line several up. The strip of thumbnails sets which piece sits in front.'],
       ['Adjust a piece.', 'Select one to change how it blends with what is underneath, its opacity, flip or duplicate it, lock it in place, cut out its background, or erase parts of it with the other layers in view.'],
       ['Add print effects.', 'Effects puts halftone, riso, CMYK, duotone and the rest on a piece without leaving the canvas. Select several pieces, or all of them, to give them the same effect.'],
       ['Set the page.', 'Choose the shape of the canvas and a background: a colour, a paper or fabric, or a garment to see the design on.'],
