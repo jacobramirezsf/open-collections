@@ -39,7 +39,7 @@ async function pushNow(): Promise<void> {
   state.syncing = true
   emit()
   try {
-    await api('/api/userdata', { method: 'PUT', body: JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.list() } }) })
+    await api('/api/userdata', { method: 'PUT', body: JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized() } }) })
     state.error = null
   } catch (e) {
     state.error = 'Sync failed. Changes are saved in this browser and will retry.'
@@ -150,7 +150,7 @@ export async function signOut(): Promise<void> {
 if (typeof document !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && dirty && state.user) {
-      const payload = new Blob([JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.list() } })], { type: 'application/json' })
+      const payload = new Blob([JSON.stringify({ data: { boards: boardStore.list(), canvases: canvasStore.serialized() } })], { type: 'application/json' })
       navigator.sendBeacon('/api/userdata', payload)
       dirty = false
     }

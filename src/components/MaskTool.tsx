@@ -2,17 +2,41 @@
 // with a soft brush or a magic wand (tap a colour to take that whole area), deep pinch-zoom,
 // invert / soften / shrink / expand, and undo — the manual
 // mask workflow from collage apps, done non-destructively over the pristine original.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 const WORK_MAX = 2200
 const LOUPE = 128 // px across: the magnifier shown above a finger while it paints
 const UNDO_CAP = 15
 
+// Erasing a canvas layer in place: the layer is shown where it sits on the canvas (turned, flipped
+// and stretched the same way) with the layers under and over it drawn around it, so the brush can
+// follow what the other layers are doing. Only this layer is ever painted.
+export interface MaskContext {
+  // image pixel → world: the layer's rotation, flip and stretch, as a CSS matrix(a, b, c, d)
+  matrix: [number, number, number, number]
+  below: ReactNode // positioned in world coordinates (image pixel 0,0 is the world origin)
+  above: ReactNode
+  blend?: string // the layer's own blend mode and opacity, so it looks the way it does on the canvas
+  opacity?: number
+}
+
 interface Props {
   original: HTMLCanvasElement // pristine RGB source
   current: HTMLCanvasElement // current image (its alpha seeds the mask)
+  display?: HTMLCanvasElement // what to show while painting, when the layer is drawn through effects
+  context?: MaskContext
   onApply: (result: HTMLCanvasElement) => void
   onClose: () => void
+}
+
+const CONTEXT_KEY = 'open-collections:erase-in-place'
+
+const IDENTITY: [number, number, number, number] = [1, 0, 0, 1]
+
+// the size an image is painted at inside the tool
+export function maskWorkSize(src: { width: number; height: number }): { w: number; h: number } {
+  const k = Math.min(1, WORK_MAX / Math.max(src.width, src.height))
+  return { w: Math.max(1, Math.round(src.width * k)), h: Math.max(1, Math.round(src.height * k)) }
 }
 
 function scaled(src: HTMLCanvasElement, max: number): HTMLCanvasElement {
@@ -95,9 +119,18 @@ function wandSelect(img: ImageData, sx: number, sy: number, tol: number, contigu
   return out
 }
 
-export default function MaskTool({ original, current, onApply, onClose }: Props) {
+export default function MaskTool({ original, current, display, context, onApply, onClose }: Props) {
   const stageRef = useRef<HTMLDivElement>(null)
+  const worldRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<HTMLCanvasElement>(null)
+  // image pixel → world. Without a canvas around it the image is simply upright.
+  const M = context?.matrix ?? IDENTITY
+  const det = M[0] * M[3] - M[1] * M[2] || 1
+  const Mi: [number, number, number, number] = [M[3] / det, -M[1] / det, -M[2] / det, M[0] / det]
+  const [around, setAround] = useState(() => {
+    try { return localStorage.getItem(CONTEXT_KEY) !== 'off' } catch { return true }
+  })
+  const showAround = !!context && around
   const baseRef = useRef<HTMLCanvasElement | null>(null)
   const maskRef = useRef<HTMLCanvasElement | null>(null)
   const initialMask = useRef<HTMLCanvasElement | null>(null)
@@ -134,7 +167,15 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
 
   // ---- setup ----
   useEffect(() => {
-    const base = scaled(original, WORK_MAX)
+    let base = scaled(original, WORK_MAX)
+    if (display) {
+      // same working size as the source, showing the layer as it is drawn on the canvas
+      const shown = document.createElement('canvas')
+      shown.width = base.width
+      shown.height = base.height
+      shown.getContext('2d')!.drawImage(display, 0, 0, shown.width, shown.height)
+      base = shown
+    }
     baseRef.current = base
     setWorkWidth(base.width)
     // seed the mask from the current image's alpha (white where visible, transparent where erased)
@@ -154,15 +195,24 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     view.height = base.height
     // fit into the stage
     const st = stageRef.current!.getBoundingClientRect()
-    const z = Math.min((st.width - 24) / base.width, (st.height - 24) / base.height)
-    tf.current = { z, tx: (st.width - base.width * z) / 2, ty: (st.height - base.height * z) / 2 }
+    // the image's footprint in world coordinates, once turned and stretched
+    const xs = [0, M[0] * base.width, M[2] * base.height, M[0] * base.width + M[2] * base.height]
+    const ys = [0, M[1] * base.width, M[3] * base.height, M[1] * base.width + M[3] * base.height]
+    const bx = Math.min(...xs)
+    const by = Math.min(...ys)
+    const bw = Math.max(...xs) - bx
+    const bh = Math.max(...ys) - by
+    // with the canvas around it, leave room to see what the layer sits against
+    const room = context ? 0.72 : 1
+    const z = Math.min((st.width - 24) / bw, (st.height - 24) / bh) * room
+    tf.current = { z, tx: (st.width - bw * z) / 2 - bx * z, ty: (st.height - bh * z) / 2 - by * z }
     applyTf()
     compose()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const applyTf = () => {
-    const v = viewRef.current
+    const v = worldRef.current
     if (!v) return
     const { z, tx, ty } = tf.current
     v.style.transform = `translate(${tx}px, ${ty}px) scale(${z})`
@@ -206,6 +256,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     if (c.width !== LOUPE * dpr) c.width = c.height = LOUPE * dpr
     const r = stage.getBoundingClientRect()
     const { z, tx, ty } = tf.current
+    // the finger's position in world coordinates
     const px = (at.cx - r.left - tx) / z
     const py = (at.cy - r.top - ty) / z
     const { tool, size } = live.current
@@ -215,7 +266,7 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     const ctx = c.getContext('2d')!
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, c.width, c.height)
-    ctx.setTransform(k, 0, 0, k, c.width / 2 - px * k, c.height / 2 - py * k)
+    ctx.setTransform(k * M[0], k * M[1], k * M[2], k * M[3], c.width / 2 - px * k, c.height / 2 - py * k)
     ctx.imageSmoothingEnabled = z * mag < 3
     ctx.drawImage(v, 0, 0)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
@@ -252,6 +303,11 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const hideLoupe = () => {
     loupeAt.current = null
     setLoupePos(null)
+  }
+
+  const showOthers = (on: boolean) => {
+    setAround(on)
+    try { localStorage.setItem(CONTEXT_KEY, on ? 'on' : 'off') } catch { /* the choice just is not remembered */ }
   }
 
   // ---- history ----
@@ -304,7 +360,9 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
   const toImage = (cx: number, cy: number) => {
     const r = stageRef.current!.getBoundingClientRect()
     const { z, tx, ty } = tf.current
-    return { x: (cx - r.left - tx) / z, y: (cy - r.top - ty) / z }
+    const wx = (cx - r.left - tx) / z
+    const wy = (cy - r.top - ty) / z
+    return { x: Mi[0] * wx + Mi[2] * wy, y: Mi[1] * wx + Mi[3] * wy }
   }
 
   const stamp = useCallback((x: number, y: number) => {
@@ -313,21 +371,30 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
     const mc = mask.getContext('2d')!
     const rad = Math.max(1.5, size / tf.current.z / 2)
     const hard = 1 - soft
-    const g = mc.createRadialGradient(x, y, rad * Math.max(0.05, hard * 0.95), x, y, rad)
+    // drawn through the inverse of the layer's transform, so the brush stays round on screen even
+    // when the layer is stretched or turned
+    mc.save()
+    mc.translate(x, y)
+    mc.transform(Mi[0], Mi[1], Mi[2], Mi[3], 0, 0)
+    const g = mc.createRadialGradient(0, 0, rad * Math.max(0.05, hard * 0.95), 0, 0, rad)
     g.addColorStop(0, 'rgba(255,255,255,1)')
     g.addColorStop(1, 'rgba(255,255,255,0)')
     mc.globalCompositeOperation = mode === 'erase' ? 'destination-out' : 'source-over'
     mc.fillStyle = g
     mc.beginPath()
-    mc.arc(x, y, rad, 0, Math.PI * 2)
+    mc.arc(0, 0, rad, 0, Math.PI * 2)
     mc.fill()
+    mc.restore()
     mc.globalCompositeOperation = 'source-over'
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [size, soft, mode])
 
   const paintTo = useCallback((x: number, y: number) => {
     const st = stroke.current
     if (!st) return
-    const rad = Math.max(1.5, size / tf.current.z / 2)
+    // spaced by the brush's narrowest reach in image pixels, so a stretched layer leaves no gaps
+    const squash = Math.min(Math.hypot(Mi[0], Mi[1]), Math.hypot(Mi[2], Mi[3]))
+    const rad = Math.max(1.5, (size / tf.current.z / 2) * squash)
     const spacing = Math.max(0.75, rad * 0.35)
     const dx = x - st.last.x
     const dy = y - st.last.y
@@ -601,7 +668,19 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
         onPointerCancel={onPointerUp}
         onPointerLeave={() => setCursor(null)}
       >
-        <canvas ref={viewRef} className="mask-view" />
+        <div ref={worldRef} className="mask-world">
+          {showAround && context!.below}
+          <canvas
+            ref={viewRef}
+            className="mask-view"
+            style={{
+              transform: `matrix(${M[0]}, ${M[1]}, ${M[2]}, ${M[3]}, 0, 0)`,
+              mixBlendMode: (showAround && context!.blend && context!.blend !== 'normal' ? context!.blend : undefined) as React.CSSProperties['mixBlendMode'],
+              opacity: showAround ? context!.opacity ?? 1 : 1,
+            }}
+          />
+          {showAround && context!.above}
+        </div>
         <canvas ref={loupeRef} className="mask-loupe" style={{ width: LOUPE, height: LOUPE, left: loupePos?.left, top: loupePos?.top, display: loupePos ? 'block' : 'none' }} />
         {cursor && tool === 'brush' && (
           <div
@@ -620,6 +699,12 @@ export default function MaskTool({ original, current, onApply, onClose }: Props)
             <button type="button" className={mode === 'erase' ? 'active' : ''} onClick={() => setMode('erase')}>Erase</button>
             <button type="button" className={mode === 'restore' ? 'active' : ''} onClick={() => setMode('restore')}>Restore</button>
           </div>
+          {context && (
+            <div className="seg" title="Show the rest of the canvas while you erase. Only this layer is erased either way.">
+              <button type="button" className={around ? 'active' : ''} onClick={() => showOthers(true)}>On canvas</button>
+              <button type="button" className={!around ? 'active' : ''} onClick={() => showOthers(false)}>This layer only</button>
+            </div>
+          )}
           <div className="chips" style={{ margin: 0 }}>
             <button className="btn small" onClick={invert}>Invert</button>
             <button className="btn small" onClick={soften}>Soften</button>

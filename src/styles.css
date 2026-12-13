@@ -640,3 +640,61 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 .admin-table { border-collapse: collapse; font-size: 13px; min-width: 520px; }
 .admin-table th { text-align: left; font-weight: 600; color: var(--fg-2); font-size: 12px; }
 .admin-table th, .admin-table td { padding: 7px 22px 7px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+
+/* Canvas: stretching a piece. The side handles only appear once its aspect is unlocked. */
+.scale-handle.edge { border-radius: 5px; }
+.scale-handle.edge.n, .scale-handle.edge.s { width: 28px; height: 12px; left: 50%; margin-left: -14px; cursor: ns-resize; }
+.scale-handle.edge.e, .scale-handle.edge.w { width: 12px; height: 28px; top: 50%; margin-top: -14px; cursor: ew-resize; }
+.scale-handle.edge.n { top: -7px; }
+.scale-handle.edge.s { bottom: -7px; }
+.scale-handle.edge.e { right: -7px; }
+.scale-handle.edge.w { left: -7px; }
+
+/* Erasing a layer where it sits: the rest of the canvas is laid out around it and cannot be touched */
+.mask-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
+.mask-artboard { position: absolute; overflow: hidden; pointer-events: none; }
+.mask-artboard .piece { cursor: default; }
+.mask-dock .row { flex-wrap: wrap; }
+
+/* Canvas side panels (type, effects): they take the place of the tool list while open */
+.side-panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.side-head { display: flex; align-items: center; gap: 8px; font-size: 13px; position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 2px 0 6px; border-bottom: 1px solid var(--line); }
+.side-head .faint { font-size: 11px; }
+.side-note { font-size: 11px; line-height: 1.45; margin: 0; }
+.side-ctl { display: block; }
+.side-ctl input[type="range"] { width: 100%; accent-color: var(--fg); display: block; }
+.side-row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; }
+.side-row .check { height: 30px; }
+.side-panel input[type="color"] { width: 44px; height: 30px; padding: 2px; border: 1px solid var(--line-2); border-radius: 3px; background: #fff; display: block; }
+.side-panel select.input { width: 100%; }
+.side-group { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.fx-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.seg.seg-wrap { flex-wrap: wrap; height: auto; }
+.seg.seg-wrap button { height: 28px; }
+.text-area { width: 100%; font-size: 16px; line-height: 1.3; resize: vertical; min-height: 64px; }
+.font-current { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; height: 40px; font-size: 20px; text-align: left; cursor: pointer; overflow: hidden; white-space: nowrap; }
+.font-current .faint { font-size: 11px; font-family: var(--font); font-weight: 400; font-style: normal; }
+.font-list { margin-top: 6px; border: 1px solid var(--line-2); border-radius: 4px; padding: 6px; }
+.font-scroll { max-height: 240px; overflow-y: auto; margin-top: 4px; overscroll-behavior: contain; }
+.font-row { display: block; width: 100%; text-align: left; border: none; background: none; padding: 5px 6px; border-radius: 3px; font-size: 20px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; color: var(--fg); }
+.font-row:hover { background: var(--bg-2); }
+.font-row.active { background: var(--fg); color: var(--bg); }
+@media (pointer: fine) and (min-width: 900px) {
+  .canvas-studio.panel-open { grid-template-columns: 330px minmax(0, 1fr); }
+}
+/* the panel heading stays put while its controls scroll, so nothing may show above it */
+.canvas-studio.panel-open > .canvas-dock { padding-top: 0; }
+.side-head { padding-top: 10px; }
+@media not ((pointer: fine) and (min-width: 900px)) {
+  /* on a phone the panel shares the screen with the canvas it is changing */
+  .canvas-studio.panel-open .canvas-dock { max-height: 46vh; }
+  .font-scroll { max-height: 150px; }
+}
+.piece-handles { position: absolute; pointer-events: none; z-index: 4; outline: 2px solid #3a6ea5; outline-offset: 1px; }
+.piece-handles > span { pointer-events: auto; }
+/* a piece's image fills its box exactly, so a stretched piece is drawn stretched (the viewer's
+   general rule for stage images would otherwise hold it at its natural proportions) */
+.viewer .stage .piece img { width: 100%; height: 100%; max-width: none; max-height: none; object-fit: fill; }
+/* a piece whose image is kept on another device */
+.piece.missing { outline: 1px dashed var(--fg-3); background: rgba(138,135,127,0.14); display: flex; align-items: center; justify-content: center; }
+.piece-missing { font-size: 11px; color: var(--fg-2); text-align: center; padding: 6px; line-height: 1.3; }

@@ -74,6 +74,20 @@ export async function deleteBlob(key: string): Promise<void> {
   }
 }
 
+export async function listKeys(): Promise<string[]> {
+  const db = await open()
+  if (!db) return []
+  return new Promise((resolve) => {
+    try {
+      const req = tx(db, 'readonly').getAllKeys()
+      req.onsuccess = () => resolve((req.result as IDBValidKey[]).map(String))
+      req.onerror = () => resolve([])
+    } catch {
+      resolve([])
+    }
+  })
+}
+
 // Object URLs are cached per key so repeated renders of the same board do not leak them.
 const urls = new Map<string, string>()
 

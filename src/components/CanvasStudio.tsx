@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { boardStore, type Board } from '../lib/boards'
 import { IDB_PREFIX, putBlob } from '../lib/blobstore'
-import { BLEND_MODES, canvasStore, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
-import { FONTS, TEXT_DEFAULTS, TEXT_SHAPES, renderTextPiece, type TextProps } from '../lib/textpiece'
-import MaskTool from './MaskTool'
-import { EFFECTS } from '../lib/textures'
+import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
+import { FONT_PX, TEXT_DEFAULTS, loadCustomFonts, renderTextPiece, type TextProps } from '../lib/textpiece'
+import { FX_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '../lib/piecefx'
+import MaskTool, { maskWorkSize, type MaskContext } from './MaskTool'
+import FxPanel from './CanvasFx'
+import TextPanel from './TextPanel'
 import BackgroundPicker, { backgroundImageUrl, backgroundLabel, isContainedBackground, isSheetValue } from './BackgroundPicker'
 import { isLocalUrl, proxyImageUrl, uploadEdit } from '../lib/api'
 import { saveImage } from '../lib/save'
@@ -45,6 +47,34 @@ function upscale(img: CanvasImageSource, tw: number, th: number): HTMLCanvasElem
 }
 const isTouch = () => typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches
 
+function loadImage(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((ok) => {
+    const im = new Image()
+    if (!isLocalUrl(url)) im.crossOrigin = 'anonymous'
+    im.onload = () => ok(im)
+    im.onerror = () => ok(null)
+    im.src = url
+  })
+}
+
+// an image as a canvas `w` pixels wide, keeping its own proportions
+function toWidth(img: HTMLImageElement, w: number): HTMLCanvasElement {
+  const h = Math.max(1, Math.round((w * img.naturalHeight) / img.naturalWidth))
+  if (w > img.naturalWidth * 1.8) return upscale(img, w, h)
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  const ctx = c.getContext('2d')!
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(img, 0, 0, w, h)
+  return c
+}
+
+const FX_PREVIEW = 1200 // longest edge the on-screen effect preview is rendered at
+const newId = () => Math.random().toString(36).slice(2, 9)
+type Handle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w'
+type Start = { x: number; y: number; scale: number; rotation: number; stretch: number }
+
 interface Props {
   id: string
   onClose: () => void
@@ -82,9 +112,13 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const [selected, setSelected] = useState<string[]>([])
   const [marquee, setMarquee] = useState<null | { x0: number; y0: number; x1: number; y1: number }>(null)
   const [exportScale, setExportScale] = useState(2)
-  const [textEdit, setTextEdit] = useState<null | { id: string | null; props: TextProps }>(null)
+  // lettering being set: `before` is the layer list to go back to if it is cancelled
+  const [textEdit, setTextEdit] = useState<null | { id: string; props: TextProps; isNew: boolean; before: string }>(null)
+  const [fxOpen, setFxOpen] = useState(false)
+  const [fxUrls, setFxUrls] = useState<Record<string, { key: string; url: string }>>({}) // rendered effects, by piece
+  const [fxBusy, setFxBusy] = useState(false)
   const [bgPicker, setBgPicker] = useState(false)
-  const [erasing, setErasing] = useState<null | { id: string; canvas: HTMLCanvasElement }>(null)
+  const [erasing, setErasing] = useState<null | { id: string; canvas: HTMLCanvasElement; display?: HTMLCanvasElement }>(null)
   const [bgNatural, setBgNatural] = useState<{ w: number; h: number } | null>(null)
   const [view, setView] = useState({ z: 1, x: 0, y: 0 }) // artboard zoom and pan
   const pan = useRef<null | { x: number; y: number; vx: number; vy: number }>(null)
@@ -102,11 +136,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const pointers = useRef(new Map<number, { x: number; y: number }>())
   const gesture = useRef<null | {
     kind: 'move' | 'pinch' | 'handle' | 'marquee' | 'rotate'
-    corner?: 'nw' | 'ne' | 'sw' | 'se'
+    corner?: Handle
     ids: string[]
     px: number // pointer position at gesture start, in canvas units
     py: number
-    starts: Map<string, { x: number; y: number; scale: number; rotation: number }>
+    starts: Map<string, Start>
     cx?: number // selection centroid at gesture start
     cy?: number
     dist?: number
@@ -131,6 +165,20 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
   }, [doc?.background])
   useEffect(() => canvasStore.subscribe(() => setDoc(canvasStore.get(id) ?? null)), [id])
+  // say so when the browser refuses to keep the canvas, rather than losing it quietly on reload
+  const storeError = useRef<string | null>(null)
+  useEffect(
+    () =>
+      canvasStore.subscribe(() => {
+        const err = canvasStore.lastPersistError()
+        if (err && err !== storeError.current) {
+          setToast(err)
+          setTimeout(() => setToast(null), 6000)
+        }
+        storeError.current = err
+      }),
+    [],
+  )
 
   const say = useCallback((m: string) => {
     setToast(m)
@@ -199,8 +247,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
   )
 
   const startsOf = (ids: string[]) => {
-    const m = new Map<string, { x: number; y: number; scale: number; rotation: number }>()
-    for (const p of doc?.pieces || []) if (ids.includes(p.id)) m.set(p.id, { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation })
+    const m = new Map<string, Start>()
+    for (const p of doc?.pieces || []) if (ids.includes(p.id)) m.set(p.id, { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, stretch: p.stretch ?? 1 })
     return m
   }
   const centroidOf = (ids: string[]) => {
@@ -228,8 +276,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   }
   // axis-aligned bounds of a rotated piece, for marquee hit-testing
   const boundsOf = (p: CanvasPiece) => {
-    const w = 500 * p.scale
-    const h = (w * p.h) / p.w
+    const { w, h } = pieceSize(p)
     const rad = (p.rotation * Math.PI) / 180
     const ex = (Math.abs(Math.cos(rad)) * w + Math.abs(Math.sin(rad)) * h) / 2
     const ey = (Math.abs(Math.sin(rad)) * w + Math.abs(Math.cos(rad)) * h) / 2
@@ -338,20 +385,42 @@ export default function CanvasStudio({ id, onClose }: Props) {
           return st ? { x: st.x + dx, y: st.y + dy } : null
         })
       } else {
-        // any corner scales about the opposite one, so the piece grows from the corner you grab
+        // A handle resizes against the opposite corner or edge, which stays where it is. Corners
+        // keep the proportions unless the piece's aspect is unlocked (shift swaps that for one
+        // drag); the edge handles only exist when it is unlocked and move one side.
         const piece = doc.pieces.find((p) => p.id === g.ids[0])
         const st = g.starts.get(g.ids[0])
-        if (piece && st) {
-          const w0 = 500 * st.scale
-          const h0 = (w0 * piece.h) / piece.w
-          const sx = g.corner === 'nw' || g.corner === 'sw' ? -1 : 1
-          const sy = g.corner === 'nw' || g.corner === 'ne' ? -1 : 1
-          const anchor = { x: st.x - (sx * w0) / 2, y: st.y - (sy * h0) / 2 }
-          const d = Math.hypot(pt.x - anchor.x, pt.y - anchor.y)
-          const k = Math.max(0.05, Math.min(4, (st.scale * d) / Math.max(1, Math.hypot(w0, h0))))
-          const w1 = 500 * k
-          const h1 = (w1 * piece.h) / piece.w
-          updatePieces((p) => (p.id === piece.id ? { scale: k, x: anchor.x + (sx * w1) / 2, y: anchor.y + (sy * h1) / 2 } : null))
+        if (piece && st && g.corner) {
+          const { w: w0, h: h0 } = pieceSize({ ...piece, scale: st.scale, stretch: st.stretch })
+          const rad = (st.rotation * Math.PI) / 180
+          const cos = Math.cos(rad)
+          const sin = Math.sin(rad)
+          // the pointer in the piece's own frame: origin at its centre, axes along its sides
+          const lx = (pt.x - st.x) * cos + (pt.y - st.y) * sin
+          const ly = -(pt.x - st.x) * sin + (pt.y - st.y) * cos
+          // a flipped piece is mirrored on screen, handles included
+          const sx = (g.corner.includes('w') ? -1 : g.corner.includes('e') ? 1 : 0) * (piece.flipH ? -1 : 1)
+          const sy = g.corner.includes('n') ? -1 : g.corner.includes('s') ? 1 : 0
+          const ax = (-sx * w0) / 2
+          const ay = (-sy * h0) / 2
+          const free = sx === 0 || sy === 0 || !!piece.freeAspect !== e.shiftKey
+          let w1 = w0
+          let h1 = h0
+          if (free) {
+            if (sx) w1 = (lx - ax) * sx
+            if (sy) h1 = (ly - ay) * sy
+          } else {
+            w1 = (w0 * Math.hypot(lx - ax, ly - ay)) / Math.max(1, Math.hypot(w0, h0))
+          }
+          const scale = Math.max(0.05, Math.min(4, w1 / 500))
+          w1 = 500 * scale
+          const natural = (w1 * piece.h) / piece.w
+          const stretch = free ? Math.max(0.05, Math.min(20, Math.max(8, h1) / natural)) : st.stretch
+          h1 = natural * stretch
+          const mx = ax + (sx * w1) / 2
+          const my = ay + (sy * h1) / 2
+          const patch = { scale, stretch: Math.abs(stretch - 1) < 0.004 ? undefined : stretch, x: st.x + mx * cos - my * sin, y: st.y + mx * sin + my * cos }
+          updatePieces((p) => (p.id === piece.id ? patch : null))
         }
       }
       g.moved = true
@@ -391,7 +460,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
   }
 
-  const onHandleDown = (e: React.PointerEvent, p: CanvasPiece, corner: 'nw' | 'ne' | 'sw' | 'se') => {
+  const onHandleDown = (e: React.PointerEvent, p: CanvasPiece, corner: Handle) => {
     e.stopPropagation()
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     snapshot()
@@ -425,7 +494,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
     img.onload = () => {
       const n = doc.pieces.length
       const piece: CanvasPiece = {
-        id: Math.random().toString(36).slice(2, 9),
+        id: newId(),
         src,
         x: CANVAS_W / 2 + ((n % 3) - 1) * 60,
         y: canvasH / 2 + (((n / 3) | 0) % 3 - 1) * 60,
@@ -457,7 +526,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       const dataUrl = c.toDataURL('image/png') // keep alpha for cutout uploads
       snapshot()
       const piece: CanvasPiece = {
-        id: Math.random().toString(36).slice(2, 9),
+        id: newId(),
         src: dataUrl,
         x: CANVAS_W / 2,
         y: canvasH / 2,
@@ -487,7 +556,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const duplicateSel = () => {
     if (!doc || !selPieces.length) return
     snapshot()
-    const copies = selPieces.map((p) => ({ ...p, id: Math.random().toString(36).slice(2, 9), x: p.x + 40, y: p.y + 40 }))
+    const copies = selPieces.map((p) => ({ ...p, id: newId(), x: p.x + 40, y: p.y + 40 }))
     canvasStore.update(id, { pieces: [...doc.pieces, ...copies] })
     setSelected(copies.map((c) => c.id))
   }
@@ -533,9 +602,12 @@ export default function CanvasStudio({ id, onClose }: Props) {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return
+      if (erasing) return // the eraser has its own keys; none of these should reach the canvas
       if (e.key === 'Escape') {
         if (picker || menu) return // their backdrops handle it
-        if (selected.length) setSelected([])
+        if (textEdit) finishText()
+        else if (fxOpen) setFxOpen(false)
+        else if (selected.length) setSelected([])
         else onClose()
         return
       }
@@ -602,43 +674,258 @@ export default function CanvasStudio({ id, onClose }: Props) {
   }, [])
 
   // ---- lettering ----
-  const commitText = useCallback(
-    async (pieceId: string | null, props: TextProps) => {
-      setBusy('Setting type…')
+  // A text piece is a rendered image plus the settings it was set with. While the type panel is
+  // open every change re-renders it in place, so the lettering is judged against the canvas.
+  const textSeq = useRef(0)
+  const textTimer = useRef(0)
+  const textPending = useRef<null | { id: string; props: TextProps }>(null)
+  useEffect(() => {
+    void loadCustomFonts()
+  }, [])
+
+  const renderText = useCallback(
+    async (pieceId: string, props: TextProps) => {
+      const seq = ++textSeq.current
       try {
         const c = await renderTextPiece(props)
+        if (seq !== textSeq.current) return // a newer edit is already on its way
         const src = c.toDataURL('image/png')
         const cur = canvasStore.get(id)
         if (!cur) return
-        snapshot()
-        if (pieceId) {
-          canvasStore.update(id, {
-            pieces: cur.pieces.map((p) => (p.id === pieceId ? { ...p, src, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40) } : p)),
-          })
-        } else {
-          const piece: CanvasPiece = {
-            id: Math.random().toString(36).slice(2, 9),
-            src,
-            x: CANVAS_W / 2,
-            y: canvasH / 2,
-            scale: 0.8,
-            rotation: 0,
-            w: c.width,
-            h: c.height,
-            title: props.value.slice(0, 40),
-            text: props,
-          }
-          canvasStore.update(id, { pieces: [...cur.pieces, piece] })
-          setSelected([piece.id])
-        }
+        canvasStore.update(id, {
+          pieces: cur.pieces.map((p) =>
+            // the width follows the text so the letters keep their size as words are added or removed
+            p.id === pieceId ? { ...p, src, scale: (p.scale * c.width) / p.w, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40) } : p,
+          ),
+        })
       } catch (e) {
         say('Could not set that type: ' + (e as Error).message)
-      } finally {
-        setBusy(null)
       }
     },
-    [id, canvasH, snapshot, say],
+    [id, say],
   )
+
+  const addText = useCallback(async () => {
+    if (!doc) return
+    const props = { ...TEXT_DEFAULTS }
+    setBusy('Setting type…')
+    try {
+      const c = await renderTextPiece(props)
+      const before = JSON.stringify(doc.pieces)
+      snapshot()
+      const piece: CanvasPiece = {
+        id: newId(),
+        src: c.toDataURL('image/png'),
+        x: CANVAS_W / 2,
+        y: canvasH / 2,
+        scale: (72 * c.width) / (500 * FONT_PX), // letters about 72 units tall on the 1000-unit canvas
+        rotation: 0,
+        w: c.width,
+        h: c.height,
+        title: props.value.slice(0, 40),
+        text: props,
+      }
+      canvasStore.update(id, { pieces: [...(canvasStore.get(id)?.pieces || []), piece] })
+      setSelected([piece.id])
+      setFxOpen(false)
+      setTextEdit({ id: piece.id, props, isNew: true, before })
+    } catch (e) {
+      say('Could not set that type: ' + (e as Error).message)
+    } finally {
+      setBusy(null)
+    }
+  }, [doc, id, canvasH, snapshot, say])
+
+  const editText = (p: CanvasPiece) => {
+    if (!doc || !p.text || p.locked) return
+    snapshot()
+    setSelected([p.id])
+    setFxOpen(false)
+    setTextEdit({ id: p.id, props: { ...TEXT_DEFAULTS, ...p.text }, isNew: false, before: JSON.stringify(doc.pieces) })
+  }
+
+  const changeText = (props: TextProps) => {
+    if (!textEdit) return
+    setTextEdit({ ...textEdit, props })
+    textPending.current = { id: textEdit.id, props }
+    window.clearTimeout(textTimer.current)
+    textTimer.current = window.setTimeout(() => {
+      const t = textPending.current
+      textPending.current = null
+      if (t) void renderText(t.id, t.props)
+    }, 110)
+  }
+
+  const finishText = () => {
+    window.clearTimeout(textTimer.current)
+    const t = textPending.current
+    textPending.current = null
+    if (t) void renderText(t.id, t.props)
+    setTextEdit(null)
+  }
+
+  const cancelText = () => {
+    if (!textEdit) return
+    window.clearTimeout(textTimer.current)
+    textPending.current = null
+    textSeq.current++ // drop a render still in flight
+    canvasStore.update(id, { pieces: JSON.parse(textEdit.before) })
+    history.current.pop()
+    if (textEdit.isNew) setSelected([])
+    setTextEdit(null)
+  }
+
+  // the panel follows its piece: selecting something else or removing it ends the edit
+  useEffect(() => {
+    if (!textEdit) return
+    const still = doc?.pieces.some((p) => p.id === textEdit.id)
+    if (!still || selected.length !== 1 || selected[0] !== textEdit.id) finishText()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, doc?.pieces.length])
+
+  // ---- print effects on layers ----
+  // The look is rendered from each piece's plain source and its recipe, and kept only for this
+  // visit: nothing large is stored, and the recipe stays editable.
+  const fxLive = useRef<Record<string, { key: string; url: string }>>({})
+  const fxRun = useRef(0)
+  const fxBases = useRef(new Map<string, Promise<HTMLCanvasElement | null>>())
+  const fxBase = (src: string) => {
+    let b = fxBases.current.get(src)
+    if (!b) {
+      b = loadImage(src).then((im) => (im ? toWidth(im, Math.max(1, Math.round(im.naturalWidth * Math.min(1, FX_PREVIEW / Math.max(im.naturalWidth, im.naturalHeight))))) : null))
+      fxBases.current.set(src, b)
+      if (fxBases.current.size > 24) fxBases.current.delete(fxBases.current.keys().next().value!)
+    }
+    return b
+  }
+  useEffect(() => {
+    if (!doc) return
+    const pieces = doc.pieces
+    const timer = window.setTimeout(async () => {
+      const run = ++fxRun.current
+      const next = { ...fxLive.current }
+      const publish = () => {
+        fxLive.current = next
+        setFxUrls({ ...next })
+      }
+      let dirty = false
+      for (const pid of Object.keys(next)) {
+        if (!pieces.some((p) => p.id === pid && hasFx(p.fx))) {
+          URL.revokeObjectURL(next[pid].url)
+          delete next[pid]
+          dirty = true
+        }
+      }
+      if (dirty) publish()
+      for (const p of pieces) {
+        if (!hasFx(p.fx)) continue
+        const key = fxKey(p.src, p.fx, p.scale)
+        if (next[p.id]?.key === key) continue
+        setFxBusy(true)
+        const base = await fxBase(p.src)
+        await new Promise((r) => setTimeout(r, 0)) // let the panel repaint between layers
+        if (run !== fxRun.current) return
+        if (!base) continue
+        try {
+          const out = applyFx(base, p.fx, fxRefWidth(p.scale))
+          const blob: Blob | null = await new Promise((r) => out.toBlob(r, 'image/png'))
+          if (run !== fxRun.current) return
+          if (!blob) continue
+          if (next[p.id]) URL.revokeObjectURL(next[p.id].url)
+          next[p.id] = { key, url: URL.createObjectURL(blob) }
+          publish()
+        } catch (e) {
+          console.warn('effect render failed', e)
+        }
+      }
+      setFxBusy(false)
+    }, 140)
+    return () => window.clearTimeout(timer)
+  }, [doc])
+  useEffect(() => () => Object.values(fxLive.current).forEach((v) => URL.revokeObjectURL(v.url)), [])
+
+  // what a piece looks like right now: through its effects once they have rendered
+  const shownSrc = (p: CanvasPiece) => (hasFx(p.fx) && fxUrls[p.id] ? fxUrls[p.id].url : p.src)
+
+  const fxSession = useRef(0)
+  const fxCommit = useRef(0)
+  const setSelFx = (fx: PieceFx) => {
+    if (!doc || !selPieces.length) return
+    const now = Date.now()
+    if (now - fxSession.current > 900) snapshot() // one undo step per burst of slider movement
+    fxSession.current = now
+    const value = fx.stack.length ? fx : undefined
+    updatePieces((p) => (selSet.has(p.id) ? { fx: value } : null))
+    window.clearTimeout(fxCommit.current)
+    fxCommit.current = window.setTimeout(() => {
+      const cur = liveRefs.current.doc
+      if (cur) canvasStore.update(cur.id, { pieces: cur.pieces })
+    }, 320)
+  }
+  useEffect(() => {
+    if (fxOpen && !selected.length) setFxOpen(false)
+  }, [fxOpen, selected.length])
+
+  // ---- erase, and cut out the background, of one piece ----
+  const toCanvas = (im: HTMLImageElement) => {
+    const c = document.createElement('canvas')
+    c.width = im.naturalWidth
+    c.height = im.naturalHeight
+    c.getContext('2d')!.drawImage(im, 0, 0)
+    return c
+  }
+  const openErase = async (p: CanvasPiece) => {
+    setBusy('Opening…')
+    const im = await loadImage(p.src)
+    // a layer with effects is painted as it looks on the canvas; the erasing lands on its source
+    const fxUrl = hasFx(p.fx) ? fxUrls[p.id]?.url : undefined
+    const shown = fxUrl ? await loadImage(fxUrl) : null
+    setBusy(null)
+    if (!im) {
+      say('Could not open that piece for erasing')
+      return
+    }
+    setErasing({ id: p.id, canvas: toCanvas(im), display: shown ? toCanvas(shown) : undefined })
+  }
+
+  // Free on-device cutout, the same one the image editor uses. The model traces the outline at a
+  // working size and that outline is applied to the piece at its own resolution.
+  const cutOut = async (p: CanvasPiece) => {
+    setBusy('Removing background on-device…')
+    try {
+      const im = (p.hi ? await loadImage(p.hi) : null) || (await loadImage(p.src))
+      if (!im) throw new Error('the image would not load')
+      const full = toWidth(im, Math.round(im.naturalWidth * Math.min(1, 2600 / Math.max(im.naturalWidth, im.naturalHeight))))
+      const small = toWidth(im, Math.round(im.naturalWidth * Math.min(1, 2400 / Math.max(im.naturalWidth, im.naturalHeight))))
+      const input: Blob = await new Promise((r, j) => small.toBlob((b) => (b ? r(b) : j(new Error('encode failed'))), 'image/png'))
+      const { removeBackground } = await import('@imgly/background-removal')
+      const out = await removeBackground(input, {
+        output: { format: 'image/png', quality: 1 },
+        progress: (key: string, cur: number, total: number) => {
+          if (key.startsWith('fetch:')) setBusy(`Preparing cutout model… ${total ? Math.round((cur / total) * 100) : 0}%`)
+          else setBusy('Removing background on-device…')
+        },
+      })
+      const url = URL.createObjectURL(out)
+      const mask = await loadImage(url)
+      URL.revokeObjectURL(url)
+      if (!mask) throw new Error('the cutout came back empty')
+      const ctx = full.getContext('2d')!
+      ctx.globalCompositeOperation = 'destination-in'
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(mask, 0, 0, full.width, full.height)
+      ctx.globalCompositeOperation = 'source-over'
+      const cur = canvasStore.get(id)
+      if (!cur) return
+      snapshot()
+      canvasStore.update(id, { pieces: cur.pieces.map((x) => (x.id === p.id ? { ...x, src: full.toDataURL('image/png'), hi: undefined, w: full.width, h: full.height } : x)) })
+    } catch (e) {
+      const msg = (e as Error).message
+      say(/MIME type|dynamically imported|Importing a module/i.test(msg) ? 'The app updated in the background. Reload the page to use the cutout.' : 'Cutout failed: ' + msg)
+    } finally {
+      setBusy(null)
+    }
+  }
 
   // ---- export ----
   const renderCanvas = useCallback(async (scale = exportScale): Promise<HTMLCanvasElement> => {
@@ -680,20 +967,19 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
     const k = W / CANVAS_W
     for (const p of doc.pieces) {
-      const load = (url: string) =>
-        new Promise<HTMLImageElement | null>((ok) => {
-          const im = new Image()
-          if (!isLocalUrl(url)) im.crossOrigin = 'anonymous'
-          im.onload = () => ok(im)
-          im.onerror = () => ok(null)
-          im.src = url
-        })
       // prefer the full-resolution original; fall back to the on-screen source if it won't load
-      const img = (p.hi ? await load(p.hi) : null) || (await load(p.src))
+      const img = (p.hi ? await loadImage(p.hi) : null) || (await loadImage(p.src))
       if (!img) continue
-      const wpx = 500 * p.scale * k
-      const hpx = (wpx * p.h) / p.w
-      const drawSrc = wpx > img.naturalWidth * 1.8 ? upscale(img, Math.round(wpx), Math.round(hpx)) : img
+      const size = pieceSize(p)
+      const wpx = size.w * k
+      const hpx = size.h * k
+      let drawSrc: CanvasImageSource = wpx > img.naturalWidth * 1.8 ? upscale(img, Math.round(wpx), Math.round((wpx * p.h) / p.w)) : img
+      if (hasFx(p.fx)) {
+        // run the effects again at the size this export shows the piece, so dots and grain are
+        // drawn sharp rather than enlarged from the on-screen preview
+        const base = toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx))))
+        drawSrc = applyFx(base, p.fx, fxRefWidth(p.scale))
+      }
       ctx.imageSmoothingQuality = 'high'
       ctx.save()
       ctx.translate(p.x * k, p.y * k)
@@ -825,7 +1111,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       ? { backgroundImage: CHECKER, backgroundSize: '16px 16px' }
       : { background: bgVal }
   // the sheet is a real element rather than a CSS background so it can be turned 90 degrees
-  const bgImgStyle = (): React.CSSProperties | null => {
+  const bgImgStyle = (bw = boardW, bh = boardH): React.CSSProperties | null => {
     if (!bgUrl || !bgNatural) return null
     const deg = doc.bgRotate || 0
     const turned = deg % 180 !== 0
@@ -833,7 +1119,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
     const eh = turned ? bgNatural.w : bgNatural.h
     // garments read better filling more of the board than a strict contain
     const grow = bgVal.startsWith('garment:') ? 1.16 : 1
-    const k = isContainedBackground(bgVal) ? Math.min(boardW / ew, boardH / eh) * grow : Math.max(boardW / ew, boardH / eh)
+    const k = isContainedBackground(bgVal) ? Math.min(bw / ew, bh / eh) * grow : Math.max(bw / ew, bh / eh)
     return {
       position: 'absolute',
       left: '50%',
@@ -845,8 +1131,68 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
   }
 
+  // where a piece sits and how it is drawn, at `u` screen pixels per canvas unit
+  const pieceStyle = (p: CanvasPiece, u: number): React.CSSProperties => {
+    const size = pieceSize(p)
+    return {
+      width: size.w * u,
+      height: size.h * u,
+      left: p.x * u - (size.w * u) / 2,
+      top: p.y * u - (size.h * u) / 2,
+      transform: `rotate(${p.rotation}deg)${p.flipH ? ' scaleX(-1)' : ''}`,
+      mixBlendMode: (p.blend && p.blend !== 'normal' ? p.blend : undefined) as React.CSSProperties['mixBlendMode'],
+      opacity: p.opacity ?? 1,
+    }
+  }
+
+  // The rest of the canvas, laid out around the layer being erased. The eraser works in the
+  // layer's own pixels, so the canvas is drawn at whatever scale makes the two line up.
+  const eraseContext = (): MaskContext | undefined => {
+    const p = erasing && doc.pieces.find((x) => x.id === erasing.id)
+    if (!erasing || !p) return undefined
+    const idx = doc.pieces.indexOf(p)
+    const work = maskWorkSize(erasing.canvas)
+    const size = pieceSize(p)
+    const u = work.w / size.w // eraser pixels per canvas unit
+    const ay = (size.h * u) / work.h
+    const rad = (p.rotation * Math.PI) / 180
+    const cos = Math.cos(rad)
+    const sin = Math.sin(rad)
+    const fx = p.flipH ? -1 : 1
+    const matrix: MaskContext['matrix'] = [fx * cos, fx * sin, -ay * sin, ay * cos]
+    // the layer's centre in eraser coordinates fixes where the canvas origin falls
+    const cx = (matrix[0] * work.w) / 2 + (matrix[2] * work.h) / 2
+    const cy = (matrix[1] * work.w) / 2 + (matrix[3] * work.h) / 2
+    const frame: React.CSSProperties = { left: cx - p.x * u, top: cy - p.y * u, width: CANVAS_W * u, height: canvasH * u }
+    const layer = (q: CanvasPiece) => (
+      <div key={q.id} className="piece" style={pieceStyle(q, u)}>
+        <img src={shownSrc(q)} alt="" draggable={false} />
+      </div>
+    )
+    const bgImg = bgUrl ? bgImgStyle(CANVAS_W * u, canvasH * u) : null
+    return {
+      matrix,
+      blend: p.blend,
+      opacity: p.opacity,
+      below: (
+        <div className="mask-artboard" style={{ ...frame, ...bgStyle }}>
+          {bgUrl && bgImg && <img className="artboard-bg" src={bgUrl} alt="" draggable={false} style={bgImg} />}
+          {doc.pieces.slice(0, idx).map(layer)}
+        </div>
+      ),
+      above: <div className="mask-artboard" style={frame}>{doc.pieces.slice(idx + 1).map(layer)}</div>,
+    }
+  }
+
+  const selFx = selPieces.find((p) => hasFx(p.fx))?.fx ?? FX_DEFAULTS
+  const fxMixed = selPieces.length > 1 && new Set(selPieces.map((p) => JSON.stringify(hasFx(p.fx) ? p.fx : null))).size > 1
+  const textPiece = textEdit ? doc.pieces.find((p) => p.id === textEdit.id) : undefined
+  const panel = textEdit && textPiece ? 'text' : fxOpen && selPieces.length ? 'fx' : null
+  const anyStretched = selPieces.some((p) => p.stretch && p.stretch !== 1)
+  const allFree = selPieces.length > 0 && selPieces.every((p) => p.freeAspect)
+
   return (
-    <div className="viewer canvas-studio" role="dialog" aria-modal="true">
+    <div className={'viewer canvas-studio' + (panel ? ' panel-open' : '')} role="dialog" aria-modal="true">
       <div className="vtop">
         <button className="btn" onClick={onClose}>← Back</button>
         <button className="btn link" style={{ fontWeight: 700 }} onClick={() => { const n = prompt('Canvas name', doc.name); if (n) canvasStore.update(id, { name: n }) }}>{doc.name}</button>
@@ -882,36 +1228,33 @@ export default function CanvasStudio({ id, onClose }: Props) {
               }}
             />
           )}
-          {doc.pieces.map((p) => {
-            const wpx = 500 * p.scale * unit
-            const hpx = (wpx * p.h) / p.w
-            return (
-              <div
-                key={p.id}
-                className={'piece' + (selSet.has(p.id) ? ' sel' : '')}
-                style={{
-                  width: wpx,
-                  height: hpx,
-                  left: p.x * unit - wpx / 2,
-                  top: p.y * unit - hpx / 2,
-                  transform: `rotate(${p.rotation}deg)${p.flipH ? ' scaleX(-1)' : ''}`,
-                  mixBlendMode: (p.blend && p.blend !== 'normal' ? p.blend : undefined) as React.CSSProperties['mixBlendMode'],
-                  opacity: p.opacity ?? 1,
-                }}
-                onPointerDown={(e) => onPiecePointerDown(e, p)}
-              >
-                <img src={p.src} alt={p.title || ''} draggable={false} />
-                {one?.id === p.id && !p.locked && (
-                  <>
-                    {(['nw', 'ne', 'sw', 'se'] as const).map((c) => (
-                      <span key={c} className={'scale-handle ' + c} onPointerDown={(e) => onHandleDown(e, p, c)} />
-                    ))}
-                    <span className="rotate-handle" onPointerDown={(e) => onRotateDown(e, p)} title="Drag to rotate, hold shift to snap" />
-                  </>
-                )}
-              </div>
-            )
-          })}
+          {doc.pieces.map((p) => (
+            <div
+              key={p.id}
+              className={'piece' + (selSet.has(p.id) ? ' sel' : '') + (isMissingSrc(p.src) ? ' missing' : '')}
+              style={pieceStyle(p, unit)}
+              onPointerDown={(e) => onPiecePointerDown(e, p)}
+              onDoubleClick={() => p.text && editText(p)}
+            >
+              {isMissingSrc(p.src) ? (
+                <span className="piece-missing">This image is stored on the device it was added from</span>
+              ) : (
+                <img src={shownSrc(p)} alt={p.title || ''} draggable={false} />
+              )}
+            </div>
+          ))}
+          {/* the handles sit above every layer, so a piece under another one can still be resized */}
+          {one && !one.locked && (
+            <div className="piece-handles" style={{ ...pieceStyle(one, unit), mixBlendMode: undefined, opacity: 1 }}>
+              {(['nw', 'ne', 'sw', 'se'] as const).map((c) => (
+                <span key={c} className={'scale-handle ' + c} onPointerDown={(e) => onHandleDown(e, one, c)} title={one.freeAspect ? 'Drag to resize freely, hold shift to keep the proportions' : 'Drag to resize, hold shift to stretch'} />
+              ))}
+              {one.freeAspect && (['n', 's', 'e', 'w'] as const).map((c) => (
+                <span key={c} className={'scale-handle edge ' + c} onPointerDown={(e) => onHandleDown(e, one, c)} title="Drag to stretch this side" />
+              ))}
+              <span className="rotate-handle" onPointerDown={(e) => onRotateDown(e, one)} title="Drag to rotate, hold shift to snap" />
+            </div>
+          )}
         </div>
         {doc.pieces.length > 0 && (
           <div className="layerstrip">
@@ -922,7 +1265,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
                   onClick={(e) => setSelected(e.shiftKey ? (selSet.has(p.id) ? selected.filter((x) => x !== p.id) : [...selected, p.id]) : [p.id])}
                   title={p.title || 'Layer'}
                 >
-                  <img src={p.src} alt="" draggable={false} />
+                  {!isMissingSrc(p.src) && <img src={shownSrc(p)} alt="" draggable={false} />}
                   <span className="layerlock" onClick={(e) => { e.stopPropagation(); toggleLock(p.id) }} title={p.locked ? 'Unlock this layer' : 'Lock this layer'}>
                     {p.locked ? '🔒' : '🔓'}
                   </span>
@@ -951,9 +1294,28 @@ export default function CanvasStudio({ id, onClose }: Props) {
       </div>
       {help && <ToolIntro kind="canvas" onClose={() => { markToolIntroSeen('canvas'); setHelp(false) }} />}
       <div className="canvas-dock">
+        {panel === 'text' && textEdit && textPiece && (
+          <TextPanel
+            props={textEdit.props}
+            isNew={textEdit.isNew}
+            size={(FONT_PX * 500 * textPiece.scale) / textPiece.w}
+            onChange={changeText}
+            onSize={(n) => {
+              const cur = canvasStore.get(id)
+              if (cur) canvasStore.update(id, { pieces: cur.pieces.map((p) => (p.id === textEdit.id ? { ...p, scale: (n * p.w) / (500 * FONT_PX) } : p)) })
+            }}
+            onDone={finishText}
+            onCancel={cancelText}
+            say={say}
+          />
+        )}
+        {panel === 'fx' && (
+          <FxPanel fx={selFx} count={selPieces.length} mixed={fxMixed} rendering={fxBusy} onChange={setSelFx} onDone={() => setFxOpen(false)} />
+        )}
+        {!panel && (<>
         <div className="chips" style={{ margin: 0 }}>
           <button className="btn small primary" onClick={() => setPicker(true)}>+ Add image</button>
-          <button className="btn small" onClick={() => setTextEdit({ id: null, props: { ...TEXT_DEFAULTS } })}>+ Add text</button>
+          <button className="btn small" onClick={() => void addText()} disabled={!!busy}>+ Add text</button>
           <button className="btn small" onClick={() => setBgPicker(true)} style={{ gap: 6 }}>
             <span
               className="bg-swatch"
@@ -985,7 +1347,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           </select>
           <button className="btn small" onClick={saveToEdits} disabled={!!busy || !doc.pieces.length}>Save to Edits</button>
         </div>
-        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · arrows nudge · [ ] reorder · ⌫ removes</p>
+        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · shift+drag a corner stretches · double-click text to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
         {selPieces.length > 0 && (
           <div className="chips" style={{ margin: '6px 0 0' }}>
             <span className="faint" style={{ fontSize: 11, alignSelf: 'center', flex: '0 0 auto' }}>
@@ -1016,33 +1378,27 @@ export default function CanvasStudio({ id, onClose }: Props) {
                 <span>{Math.round((one?.opacity ?? 1) * 100)}%</span>
               </label>
             )}
-            {one && !one.locked && (
-              <button
-                className="btn small"
-                onClick={() => {
-                  setBusy('Opening…')
-                  const im = new Image()
-                  if (!isLocalUrl(one.src)) im.crossOrigin = 'anonymous'
-                  im.onload = () => {
-                    const c = document.createElement('canvas')
-                    c.width = im.naturalWidth
-                    c.height = im.naturalHeight
-                    c.getContext('2d')!.drawImage(im, 0, 0)
-                    setErasing({ id: one.id, canvas: c })
-                    setBusy(null)
-                  }
-                  im.onerror = () => {
-                    say('Could not open that piece for erasing')
-                    setBusy(null)
-                  }
-                  im.src = one.src
-                }}
-              >
-                Erase
-              </button>
+            {one?.text && !one.locked && (
+              <button className="btn small" onClick={() => editText(one)}>Edit text</button>
             )}
-            {one?.text && (
-              <button className="btn small" onClick={() => setTextEdit({ id: one.id, props: one.text! })}>Edit text</button>
+            <button className={'btn small' + (selPieces.some((p) => hasFx(p.fx)) ? ' active' : '')} onClick={() => setFxOpen(true)} title="Halftone, riso, CMYK, duotone and the other print effects, on every selected layer">
+              {selPieces.length > 1 ? `Effects on ${selPieces.length} layers` : 'Effects'}
+            </button>
+            {one && !one.locked && (
+              <button className="btn small" onClick={() => void openErase(one)} disabled={!!busy} title="Paint parts of this layer away, with the other layers in view">Erase</button>
+            )}
+            {one && !one.locked && !one.text && (
+              <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer">Cut out</button>
+            )}
+            <button
+              className={'btn small' + (allFree ? ' active' : '')}
+              onClick={() => mutateSel(() => ({ freeAspect: !allFree }))}
+              title={allFree ? 'Corners and sides resize freely. Click to keep the proportions again.' : 'Resizing keeps the proportions. Click to stretch freely.'}
+            >
+              {allFree ? 'Aspect unlocked' : 'Aspect locked'}
+            </button>
+            {anyStretched && (
+              <button className="btn small" onClick={() => mutateSel(() => ({ stretch: undefined }))} title="Undo any stretching and return to the original proportions">Reset proportions</button>
             )}
             <button className="btn small" onClick={() => mutateSel((p) => ({ flipH: !p.flipH }))}>Flip</button>
             <button className="btn small" onClick={() => mutateSel(() => ({ rotation: 0 }))}>Straighten</button>
@@ -1063,12 +1419,15 @@ export default function CanvasStudio({ id, onClose }: Props) {
             <button className="btn small" onClick={selectAll}>Select all</button>
           </div>
         )}
+        </>)}
       </div>
 
       {erasing && (
         <MaskTool
           original={erasing.canvas}
           current={erasing.canvas}
+          display={erasing.display}
+          context={eraseContext()}
           onApply={(c) => {
             snapshot()
             const cur = canvasStore.get(id)
@@ -1095,17 +1454,6 @@ export default function CanvasStudio({ id, onClose }: Props) {
           onClose={() => setBgPicker(false)}
         />
       )}
-      {textEdit && (
-        <TextSheet
-          initial={textEdit.props}
-          isNew={!textEdit.id}
-          onClose={() => setTextEdit(null)}
-          onApply={(props) => {
-            void commitText(textEdit.id, props)
-            setTextEdit(null)
-          }}
-        />
-      )}
       {picker && <AddPicker onAdd={addFromItem} onUpload={addUpload} onClose={() => setPicker(false)} />}
       {menu && (
         <CanvasMenu
@@ -1119,96 +1467,6 @@ export default function CanvasStudio({ id, onClose }: Props) {
       )}
       {toast && <div className="toast">{toast}</div>}
     </div>
-  )
-}
-
-function TextSheet({ initial, isNew, onApply, onClose }: { initial: TextProps; isNew: boolean; onApply: (p: TextProps) => void; onClose: () => void }) {
-  const [p, setP] = useState<TextProps>(initial)
-  const set = <K extends keyof TextProps>(k: K, v: TextProps[K]) => setP((cur) => ({ ...cur, [k]: v }))
-  const font = FONTS.find((f) => f.css === p.font) || FONTS[0]
-  return (
-    <>
-      <div className="backdrop" style={{ zIndex: 86 }} onClick={onClose} />
-      <div className="pop text-pop" style={{ zIndex: 87 }} role="dialog" aria-modal="true">
-        <span className="label">{isNew ? 'Add text' : 'Edit text'}</span>
-        <textarea
-          className="input"
-          rows={2}
-          value={p.value}
-          autoFocus
-          onChange={(e) => set('value', e.target.value)}
-          style={{ fontFamily: p.font, fontWeight: p.weight, fontStyle: p.italic ? 'italic' : 'normal', fontSize: 18, marginBottom: 8, resize: 'vertical' }}
-        />
-        <div className="controls-wrap" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px 12px' }}>
-          <div>
-            <span className="label">Typeface</span>
-            <select className="input" value={p.font} onChange={(e) => { const f = FONTS.find((x) => x.css === e.target.value)!; setP((cur) => ({ ...cur, font: f.css, weight: f.weights.includes(cur.weight) ? cur.weight : f.weights[0] })) }}>
-              {FONTS.map((f) => (
-                <option key={f.css} value={f.css}>{f.label}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <span className="label">Weight</span>
-            <select className="input" value={String(p.weight)} onChange={(e) => set('weight', Number(e.target.value))}>
-              {font.weights.map((w) => (
-                <option key={w} value={String(w)}>{w === 400 ? 'Regular' : w === 700 ? 'Bold' : w === 900 ? 'Black' : String(w)}</option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <span className="label">Colour</span>
-            <div className="row" style={{ gap: 8 }}>
-              <input type="color" value={p.color} onChange={(e) => set('color', e.target.value)} />
-              <label className="check"><input type="checkbox" checked={p.italic} onChange={(e) => set('italic', e.target.checked)} /> Italic</label>
-            </div>
-          </div>
-          <div>
-            <span className="label">Align</span>
-            <div className="seg">
-              {(['left', 'center', 'right'] as const).map((a) => (
-                <button key={a} type="button" className={p.align === a ? 'active' : ''} onClick={() => set('align', a)}>{a}</button>
-              ))}
-            </div>
-          </div>
-          <label className="slider">
-            <span className="label">Tracking · {p.tracking.toFixed(2)}em</span>
-            <input type="range" min={-0.08} max={0.5} step={0.01} value={p.tracking} onChange={(e) => set('tracking', Number(e.target.value))} />
-          </label>
-          <label className="slider">
-            <span className="label">Leading · {p.leading.toFixed(2)}</span>
-            <input type="range" min={0.85} max={2} step={0.01} value={p.leading} onChange={(e) => set('leading', Number(e.target.value))} />
-          </label>
-          <div>
-            <span className="label">Shape</span>
-            <select className="input" value={p.shape} onChange={(e) => set('shape', e.target.value as TextProps['shape'])}>
-              {TEXT_SHAPES.map((sh) => (
-                <option key={sh.key} value={sh.key}>{sh.label}</option>
-              ))}
-            </select>
-          </div>
-          {(p.shape === 'arch' || p.shape === 'valley') && (
-            <label className="slider">
-              <span className="label">Curve · {Math.round(p.curve * 100)}%</span>
-              <input type="range" min={0.15} max={1} step={0.05} value={p.curve} onChange={(e) => set('curve', Number(e.target.value))} />
-            </label>
-          )}
-          <div style={{ gridColumn: '1 / -1' }}>
-            <span className="label">Effect</span>
-            <select className="input" value={p.effect || 'none'} onChange={(e) => set('effect', e.target.value as TextProps['effect'])}>
-              <option value="none">None</option>
-              {EFFECTS.map((e2) => (
-                <option key={e2.key} value={e2.key}>{e2.label}</option>
-              ))}
-            </select>
-          </div>
-        </div>
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="btn primary" onClick={() => onApply(p)} disabled={!p.value.trim()}>{isNew ? 'Add to canvas' : 'Update'}</button>
-          <button className="btn" onClick={onClose}>Cancel</button>
-        </div>
-      </div>
-    </>
   )
 }
 
