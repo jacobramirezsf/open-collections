@@ -5,7 +5,7 @@ import { boardStore, type Board } from '../lib/boards'
 import { IDB_PREFIX, putBlob } from '../lib/blobstore'
 import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, type CanvasSaveState, type CanvasSize, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
 import { FONT_PX, TEXT_DEFAULTS, loadCustomFonts, renderTextPiece, type TextProps } from '../lib/textpiece'
-import { FX_DEFAULTS, FX_HT_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '../lib/piecefx'
+import { FX_DEFAULTS, FX_HT_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, srcId, type PieceFx } from '../lib/piecefx'
 import { TEXTURE_DEFAULTS, effectDef } from '../lib/textures'
 import MaskTool, { maskWorkSize, type MaskContext } from './MaskTool'
 import FxPanel from './CanvasFx'
@@ -155,6 +155,20 @@ async function knockMask(p: CanvasPiece, tops: CanvasPiece[], long: number, outl
   return applyMask(out, maskOf(p))
 }
 
+// The colour a piece of lettering or a shape is drawn in, if it is one of those.
+const ownInkOf = (p?: Pick<CanvasPiece, 'text' | 'shape'> | null): string | null =>
+  p?.text ? p.text.color : p?.shape ? (isLinear(p.shape.kind) || !p.shape.filled ? p.shape.stroke : p.shape.fill) : null
+
+// Effects on lettering and shapes start out in the piece's own colour. When that colour is
+// changed afterwards, the effect inks that were still matching it change with it; an ink that was
+// deliberately set to something else is left alone.
+function followInk(fx: PieceFx | undefined, from: string | null, to: string | null): PieceFx | undefined {
+  if (!fx || !from || !to || from.toLowerCase() === to.toLowerCase()) return fx
+  const same = (c: string) => c.toLowerCase() === from.toLowerCase()
+  if (!same(fx.tex.ink) && !same(fx.ht.ink)) return fx
+  return { ...fx, tex: same(fx.tex.ink) ? { ...fx.tex, ink: to } : fx.tex, ht: same(fx.ht.ink) ? { ...fx.ht, ink: to } : fx.ht }
+}
+
 // CSS for showing an image through its mask; `fit` matches how the image itself is fitted
 function maskCss(mask: string | undefined, fit: '100% 100%' | 'contain'): React.CSSProperties {
   if (!mask) return {}
@@ -171,6 +185,12 @@ function bgScale(bg: string, fit: 'fit' | 'fill' | undefined, W: number, H: numb
 }
 
 const FX_PREVIEW = 1200 // longest edge the on-screen effect preview is rendered at
+// The widest a piece can be made: twelve times the half-canvas, so six canvases across. Long
+// lines of type and merged layers pass the old limit of two canvases without being oversized.
+const MAX_SCALE = 12
+// layers copied with ⌘C; kept outside the component so they can be pasted into another canvas
+let clipboard: CanvasPiece[] = []
+let clipboardPastes = 0
 const newId = () => Math.random().toString(36).slice(2, 9)
 type Box = { x0: number; x1: number; y0: number; y1: number }
 type AlignMode = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom'
@@ -258,6 +278,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const [textEdit, setTextEdit] = useState<null | { id: string; props: TextProps; isNew: boolean; before: string }>(null)
   const [shapeEdit, setShapeEdit] = useState<null | { id: string; props: ShapeProps; isNew: boolean; before: string }>(null)
   const [fxOpen, setFxOpen] = useState(false)
+  const [dropping, setDropping] = useState(false) // image files are being dragged over the canvas
   const [fxUrls, setFxUrls] = useState<Record<string, { key: string; url: string }>>({}) // rendered effects, by piece
   const [fxBusy, setFxBusy] = useState(false)
   const [knockUrls, setKnockUrls] = useState<Record<string, { key: string; url: string }>>({}) // knockout masks, by the piece they cut into
@@ -296,6 +317,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
     dist?: number
     angle?: number
     moved?: boolean
+    sx?: number // where the pointer went down, on screen
+    sy?: number
     // moving: the selection's bounds at the start, and the lines it can snap to
     box?: Box
     snapX?: number[]
@@ -388,6 +411,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const selPieces = useMemo(() => (doc ? doc.pieces.filter((p) => selSet.has(p.id)) : []), [doc, selSet])
   const one = selPieces.length === 1 ? selPieces[0] : null // affordances that only make sense for a single piece
 
+  // The layers as a drag in progress has them, set the instant each pointer move is handled. The
+  // drag is saved from this and not from what was last drawn: the release can arrive before the
+  // screen has caught up with the final move, and saving the drawn state then lost that move
+  // (or, released outside the canvas, the whole drag).
+  const inFlight = useRef<CanvasPiece[] | null>(null)
   const updatePieces = useCallback(
     (fn: (p: CanvasPiece) => Partial<CanvasPiece> | null, commitDoc = false) => {
       if (!doc) return
@@ -396,7 +424,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
         return patch ? { ...p, ...patch } : p
       })
       if (commitDoc) canvasStore.update(id, { pieces })
-      else setDoc({ ...doc, pieces }) // transient while gesturing
+      else {
+        inFlight.current = pieces
+        setDoc({ ...doc, pieces }) // transient while gesturing
+      }
     },
     [doc, id],
   )
@@ -424,7 +455,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       return {
         x: (g.cx || 0) + dx * cos - dy * sin,
         y: (g.cy || 0) + dx * sin + dy * cos,
-        scale: Math.max(0.05, Math.min(4, st.scale * k)),
+        scale: Math.max(0.05, Math.min(MAX_SCALE, st.scale * k)),
         rotation: st.rotation + dA,
       }
     })
@@ -525,7 +556,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         snapX.push(b.x0, (b.x0 + b.x1) / 2, b.x1)
         snapY.push(b.y0, (b.y0 + b.y1) / 2, b.y1)
       }
-      gesture.current = { kind: 'move', ids, px: pt.x, py: pt.y, starts: startsOf(ids), box: unionOf((doc?.pieces || []).filter((q) => ids.includes(q.id))), snapX, snapY }
+      gesture.current = { kind: 'move', ids, px: pt.x, py: pt.y, sx: e.clientX, sy: e.clientY, starts: startsOf(ids), box: unionOf((doc?.pieces || []).filter((q) => ids.includes(q.id))), snapX, snapY }
     }
   }
 
@@ -569,6 +600,12 @@ export default function CanvasStudio({ id, onClose }: Props) {
   }
 
   const onPointerMove = (e: React.PointerEvent) => {
+    // The mouse is back over the canvas with no button held, yet a drag is still in progress: it
+    // was let go somewhere that sent no event (outside the window). Finish it here.
+    if (e.pointerType === 'mouse' && e.buttons === 0 && (gesture.current || pan.current)) {
+      endGesture(e)
+      return
+    }
     if (pan.current) {
       const p0 = pan.current
       setView((v) => ({ ...v, x: p0.vx + (e.clientX - p0.x), y: p0.vy + (e.clientY - p0.y) }))
@@ -599,8 +636,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
     } else if ((g.kind === 'move' || g.kind === 'handle') && pointers.current.size === 1) {
       const pt = clientToCanvas(e.clientX, e.clientY)
       if (g.kind === 'move') {
-        let dx = pt.x - g.px
-        let dy = pt.y - g.py
+        // Measured from where the pointer went down on screen, not from where that was on the
+        // canvas: on a phone, selecting a layer makes the tool area taller and the canvas shift,
+        // and the layer used to leap by that much the moment the drag began.
+        let dx = g.sx !== undefined ? (e.clientX - g.sx) / unit : pt.x - g.px
+        let dy = g.sy !== undefined ? (e.clientY - g.sy) / unit : pt.y - g.py
         // The selection's edges and centre catch on the canvas and on other layers when they come
         // within a few screen pixels; holding cmd/ctrl lets it move freely.
         let gv: number | null = null
@@ -651,7 +691,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           } else {
             w1 = (w0 * Math.hypot(lx - ax, ly - ay)) / Math.max(1, Math.hypot(w0, h0))
           }
-          const scale = Math.max(0.05, Math.min(4, w1 / 500))
+          const scale = Math.max(0.05, Math.min(MAX_SCALE, w1 / 500))
           w1 = 500 * scale
           const natural = (w1 * piece.h) / piece.w
           const stretch = free ? Math.max(0.05, Math.min(20, Math.max(8, h1) / natural)) : st.stretch
@@ -695,8 +735,9 @@ export default function CanvasStudio({ id, onClose }: Props) {
         }
         return
       }
-      if (g.moved && doc) canvasStore.update(id, { pieces: doc.pieces })
+      if (g.moved && doc) canvasStore.update(id, { pieces: inFlight.current ?? doc.pieces })
       else history.current.pop() // no-op gesture: drop the snapshot
+      inFlight.current = null
     }
   }
 
@@ -753,38 +794,79 @@ export default function CanvasStudio({ id, onClose }: Props) {
     img.src = src
   }
 
-  const addUpload = (file: File) => {
-    const img = new Image()
-    const url = URL.createObjectURL(file)
-    img.onload = () => {
-      const c = document.createElement('canvas')
-      const s = Math.min(1, 2600 / Math.max(img.naturalWidth, img.naturalHeight))
-      c.width = Math.round(img.naturalWidth * s)
-      c.height = Math.round(img.naturalHeight * s)
-      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height)
+  // Bring in image files from the device: picked in the Add image panel, dropped onto the canvas,
+  // or pasted. Several arrive as one undo step, fanned out a little so none hides another; `at`
+  // puts them where they were dropped.
+  const addUploads = async (files: File[], at?: { x: number; y: number }) => {
+    const images = files.filter((f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i.test(f.name))
+    if (!images.length) return say('Those files are not images')
+    setBusy(images.length > 1 ? `Adding ${images.length} images…` : 'Adding image…')
+    const made: CanvasPiece[] = []
+    for (const [i, file] of images.entries()) {
+      const url = URL.createObjectURL(file)
+      const img = await loadImage(url)
       URL.revokeObjectURL(url)
-      const dataUrl = c.toDataURL('image/png') // keep alpha for cutout uploads
-      snapshot()
-      const piece: CanvasPiece = {
+      if (!img || !img.naturalWidth) continue
+      const c = toWidth(img, Math.max(1, Math.round(img.naturalWidth * Math.min(1, 2600 / Math.max(img.naturalWidth, img.naturalHeight)))))
+      made.push({
         id: newId(),
-        src: dataUrl,
-        x: CANVAS_W / 2,
-        y: canvasH / 2,
+        src: c.toDataURL('image/png'), // keep alpha for cutout uploads
+        x: (at?.x ?? CANVAS_W / 2) + i * 36,
+        y: (at?.y ?? canvasH / 2) + i * 36,
         scale: 0.9,
         rotation: 0,
         w: c.width,
         h: c.height,
-        title: file.name,
-      }
-      canvasStore.update(id, { pieces: [...(canvasStore.get(id)?.pieces || []), piece] })
-      setSelected([piece.id])
+        title: file.name || 'Pasted image',
+      })
     }
-    img.src = url
+    setBusy(null)
+    if (!made.length) return say('Could not read that image')
+    if (made.length < images.length) say(`${images.length - made.length} of those could not be read as images`)
+    snapshot()
+    canvasStore.update(id, { pieces: [...(canvasStore.get(id)?.pieces || []), ...made] })
+    setSelected(made.map((p) => p.id))
   }
 
-  const mutateSel = (fn: (p: CanvasPiece) => Partial<CanvasPiece>) => {
-    if (!doc || !selPieces.length) return
+  // ---- copy and paste ----
+  // ⌘C keeps the selected layers; ⌘V puts copies of them on this canvas (or on another canvas
+  // opened afterwards). An image on the system clipboard, from a screenshot or another app, is
+  // pasted as a new layer instead.
+  const pasteLayers = () => {
+    const cur = canvasStore.get(id)
+    if (!cur || !clipboard.length) return false
+    clipboardPastes += 1
+    const copies = clipboard.map((p) => ({ ...p, id: newId(), locked: undefined, x: p.x + 40 * clipboardPastes, y: p.y + 40 * clipboardPastes }))
     snapshot()
+    canvasStore.update(id, { pieces: [...cur.pieces, ...copies] })
+    setSelected(copies.map((c) => c.id))
+    return true
+  }
+  const copyPaste = useRef({ addUploads, pasteLayers })
+  copyPaste.current = { addUploads, pasteLayers }
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      if (document.querySelector('.mask-tool')) return
+      const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'))
+      if (files.length) {
+        e.preventDefault()
+        void copyPaste.current.addUploads(files)
+      } else if (copyPaste.current.pasteLayers()) e.preventDefault()
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [])
+
+  // `burst` names a run of changes that should undo as one step (dragging a slider sends dozens;
+  // without this each took a place in the undo history and pushed older steps out of it).
+  const lastBurst = useRef({ name: '', at: 0 })
+  const mutateSel = (fn: (p: CanvasPiece) => Partial<CanvasPiece>, burst?: string) => {
+    if (!doc || !selPieces.length) return
+    const now = Date.now()
+    if (!burst || burst !== lastBurst.current.name || now - lastBurst.current.at > 900) snapshot()
+    lastBurst.current = { name: burst || '', at: now }
     canvasStore.update(id, { pieces: doc.pieces.map((p) => (selSet.has(p.id) ? { ...p, ...fn(p) } : p)) })
   }
   const removeSel = () => {
@@ -837,6 +919,29 @@ export default function CanvasStudio({ id, onClose }: Props) {
     canvasStore.update(id, { pieces })
   }
 
+  // A drag that started on the canvas carries on, and ends, wherever the pointer goes: over the
+  // tool column, the layer strip or the top bar. Without this, letting go outside the canvas area
+  // left the drag unfinished.
+  const dragHandlers = useRef({ move: onPointerMove, end: endGesture })
+  dragHandlers.current = { move: onPointerMove, end: endGesture }
+  useEffect(() => {
+    const outside = (e: PointerEvent) => !stageRef.current?.contains(e.target as Node)
+    const move = (e: PointerEvent) => {
+      if (outside(e) && (gesture.current || pan.current)) dragHandlers.current.move(e as unknown as React.PointerEvent)
+    }
+    const end = (e: PointerEvent) => {
+      if (outside(e) && (gesture.current || pan.current || pointers.current.has(e.pointerId))) dragHandlers.current.end(e as unknown as React.PointerEvent)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+    return () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+    }
+  }, [])
+
   // ---- desktop: hold space to pan ----
   // With space down, a drag moves the view wherever it starts, over a layer or a handle included,
   // and nothing on the canvas is selected or moved.
@@ -880,7 +985,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (e.key === 'Escape') {
         if (picker || menu) return // their backdrops handle it
         if (textEdit) finishText()
-        else if (shapeEdit) setShapeEdit(null)
+        else if (shapeEdit) finishShape()
         else if (fxOpen) setFxOpen(false)
         else if (selected.length) setSelected([])
         else onClose()
@@ -892,7 +997,18 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (mod && e.key.toLowerCase() === 'a') { e.preventDefault(); selectAll(); return }
       if (!selPieces.length) return
       if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSel(); return }
-      if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removeSel(); return }
+      if (mod && e.key.toLowerCase() === 'c' && !window.getSelection()?.toString()) {
+        clipboard = selPieces.map((p) => ({ ...p }))
+        clipboardPastes = 0
+        say(selPieces.length === 1 ? 'Layer copied. ⌘V pastes it.' : `${selPieces.length} layers copied. ⌘V pastes them.`)
+        return // not prevented: the system clipboard is left to do what it does
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault()
+        // with a panel open the key is far more likely meant for a control in it than for the layer
+        if (!textEdit && !shapeEdit && !fxOpen) removeSel()
+        return
+      }
       if (e.key === ']') { reorderSel(1); return }
       if (e.key === '[') { reorderSel(-1); return }
       if (e.key.startsWith('Arrow')) {
@@ -900,7 +1016,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         const step = e.shiftKey ? 20 : 5
         const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
         const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
-        mutateSel((p) => ({ x: p.x + dx, y: p.y + dy }))
+        mutateSel((p) => (p.locked ? {} : { x: p.x + dx, y: p.y + dy })) // a locked layer stays put
       }
     }
     window.addEventListener('keydown', onKey)
@@ -941,7 +1057,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
         wheelLive.current.active = false
         wheelLive.current.g = null
         const cur = liveRefs.current.doc
-        if (cur) canvasStore.update(cur.id, { pieces: cur.pieces })
+        if (cur) canvasStore.update(cur.id, { pieces: inFlight.current ?? cur.pieces })
+        inFlight.current = null
       }, 350)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
@@ -971,7 +1088,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           pieces: cur.pieces.map((p) =>
             // the width follows the text so the letters keep their size as words are added or removed
             // (a mask painted on the old lettering no longer lines up with the new, so it goes)
-            p.id === pieceId ? { ...p, src, mask: undefined, scale: (p.scale * c.width) / p.w, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40) } : p,
+            p.id === pieceId ? { ...p, src, mask: undefined, scale: (p.scale * c.width) / p.w, w: c.width, h: c.height, text: props, title: props.value.slice(0, 40), fx: followInk(p.fx, ownInkOf(p), props.color) } : p,
           ),
         })
       } catch (e) {
@@ -1081,8 +1198,22 @@ export default function CanvasStudio({ id, onClose }: Props) {
     window.clearTimeout(textTimer.current)
     const t = textPending.current
     textPending.current = null
-    if (t) void renderText(t.id, t.props)
     setTextEdit(null)
+    if (!textEdit) return
+    const tid = textEdit.id
+    const cur = canvasStore.get(id)
+    if (!(t ? t.props : textEdit.props).value.trim()) {
+      // left with nothing typed: there is no lettering to keep, so the piece goes rather than
+      // staying on the canvas as an invisible layer
+      textSeq.current++
+      if (cur) canvasStore.update(id, { pieces: textEdit.isNew ? JSON.parse(textEdit.before) : cur.pieces.filter((p) => p.id !== tid) })
+      if (textEdit.isNew) history.current.pop()
+      setSelected((sel) => sel.filter((x) => x !== tid))
+      return
+    }
+    if (t) void renderText(t.id, t.props)
+    // opened and closed without a change: do not leave an undo step that undoes nothing
+    else if (cur && !textEdit.isNew && JSON.stringify(cur.pieces) === textEdit.before) history.current.pop()
   }
 
   const cancelText = () => {
@@ -1138,7 +1269,13 @@ export default function CanvasStudio({ id, onClose }: Props) {
     // the proportions are whatever the piece has been dragged to on the canvas
     const next = { ...props, ratio: piece.shape?.ratio ?? props.ratio }
     setShapeEdit({ ...shapeEdit, props: next })
-    canvasStore.update(id, { pieces: cur.pieces.map((p) => (p.id === shapeEdit.id ? { ...p, ...shapePatch(p, next) } : p)) })
+    canvasStore.update(id, { pieces: cur.pieces.map((p) => (p.id === shapeEdit.id ? { ...p, ...shapePatch(p, next), fx: followInk(p.fx, ownInkOf(p), ownInkOf({ shape: next })) } : p)) })
+  }
+  const finishShape = () => {
+    // opened and closed without a change: do not leave an undo step that undoes nothing
+    const cur = canvasStore.get(id)
+    if (shapeEdit && !shapeEdit.isNew && cur && JSON.stringify(cur.pieces) === shapeEdit.before) history.current.pop()
+    setShapeEdit(null)
   }
   const cancelShape = () => {
     if (!shapeEdit) return
@@ -1150,7 +1287,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   useEffect(() => {
     if (!shapeEdit) return
     const still = doc?.pieces.some((p) => p.id === shapeEdit.id)
-    if (!still || selected.length !== 1 || selected[0] !== shapeEdit.id) setShapeEdit(null)
+    if (!still || selected.length !== 1 || selected[0] !== shapeEdit.id) finishShape()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, doc?.pieces.length])
   // Stretching a shape would stretch its outline with it, thick one way and thin the other. So
@@ -1201,7 +1338,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       pieces.forEach((p, i) => {
         const tops = knockersAbove(pieces, i)
         if (!tops.length || isMissingSrc(p.src)) return
-        const key = [placeKey(p), maskOf(p) || '', ...tops.map((q) => `${q.id}:${placeKey(q)}:${q.knockTrap || 0}:${q.src.length}:${q.src.slice(-24)}:${maskOf(q) || ''}`)].join('|')
+        const key = [placeKey(p), maskOf(p) || '', ...tops.map((q) => `${q.id}:${placeKey(q)}:${q.knockTrap || 0}:${srcId(q.src)}:${maskOf(q) || ''}`)].join('|')
         want.set(p.id, { p, tops, key })
       })
       let dirty = false
@@ -1275,7 +1412,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (dirty) publish()
       for (const p of pieces) {
         if (!hasFx(p.fx)) continue
-        const key = fxKey(p.src + (effMask(p) || ''), p.fx, p.scale)
+        const key = fxKey(p.src, effMask(p), p.fx, p.scale)
         if (next[p.id]?.key === key) continue
         setFxBusy(true)
         const base = await fxBase(p.src, effMask(p))
@@ -1318,7 +1455,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
     window.clearTimeout(fxCommit.current)
     fxCommit.current = window.setTimeout(() => {
       const cur = liveRefs.current.doc
-      if (cur) canvasStore.update(cur.id, { pieces: cur.pieces })
+      if (cur) canvasStore.update(cur.id, { pieces: inFlight.current ?? cur.pieces })
+      inFlight.current = null
     }, 320)
   }
   useEffect(() => {
@@ -1426,6 +1564,101 @@ export default function CanvasStudio({ id, onClose }: Props) {
   }
 
   // ---- export ----
+  // Draw one piece as it stands on the canvas (effects, erasing, blend, opacity and all) onto a
+  // context scaled at `k` pixels per canvas unit. `tops` are the knockout pieces to cut out of it.
+  const paintPiece = async (ctx: CanvasRenderingContext2D, p: CanvasPiece, k: number, tops: CanvasPiece[], light: boolean) => {
+    // prefer the full-resolution original; fall back to the on-screen source if it won't load
+    const img = (p.hi && !light ? await loadImage(p.hi) : null) || (await loadImage(p.src))
+    if (!img) return
+    const size = pieceSize(p)
+    const wpx = size.w * k
+    const hpx = size.h * k
+    let drawSrc: CanvasImageSource = wpx > img.naturalWidth * 1.8 ? upscale(img, Math.round(wpx), Math.round((wpx * p.h) / p.w)) : img
+    // what the piece is cut down to: its own erasing, and the outlines of any knockout pieces
+    // above it, worked out again at this size so the edge is as sharp as the rest
+    const cut: string | HTMLCanvasElement | undefined = tops.length ? await knockMask(p, tops, Math.max(64, Math.min(4000, Math.round(Math.max(wpx, hpx)))), outlineOf) : maskOf(p)
+    if (hasFx(p.fx)) {
+      // run the effects again at the size the piece is drawn, so dots and grain are sharp rather
+      // than enlarged from the on-screen preview
+      const base = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
+      drawSrc = applyFx(base, p.fx, fxRefWidth(p.scale))
+    } else if (cut) {
+      // erased and knocked-out parts are left out; the image itself still has them
+      drawSrc = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
+    }
+    ctx.imageSmoothingQuality = 'high'
+    ctx.save()
+    ctx.translate(p.x * k, p.y * k)
+    ctx.rotate((p.rotation * Math.PI) / 180)
+    if (p.flipH) ctx.scale(-1, 1)
+    ctx.globalCompositeOperation = (p.blend && p.blend !== 'normal' ? p.blend : 'source-over') as GlobalCompositeOperation
+    ctx.globalAlpha = p.opacity ?? 1
+    ctx.drawImage(drawSrc, -wpx / 2, -hpx / 2, wpx, hpx)
+    ctx.globalCompositeOperation = 'source-over'
+    ctx.globalAlpha = 1
+    ctx.restore()
+  }
+
+  // ---- merge layers ----
+  // One selected layer merges into the layer under it; several merge with each other. They are
+  // drawn together, exactly as they look, into a single image layer that takes the place of the
+  // lowest one. That is a flattening: text, shapes and effects stop being editable in it, and
+  // undo is the way back.
+  const mergeSel = async () => {
+    if (!doc || busy) return
+    let set = selPieces
+    if (set.length === 1) {
+      const idx = doc.pieces.indexOf(set[0])
+      if (idx <= 0) return say('There is no layer under this one to merge into')
+      set = [doc.pieces[idx - 1], set[0]]
+    }
+    if (set.length < 2) return
+    if (set.some((p) => p.locked)) return say('Unlock the layers first')
+    if (set.some((p) => isMissingSrc(p.src))) return say('One of these layers has an image that is on another device')
+    const box = unionOf(set)!
+    setBusy('Merging…')
+    await new Promise((r) => setTimeout(r, 30))
+    try {
+      // sharp enough for the most detailed layer in the set, within what a canvas can hold
+      const detail = Math.max(...set.map((p) => (hasFx(p.fx) ? 2 : p.w / pieceSize(p).w)))
+      const k = Math.max(0.2, Math.min(detail, 4000 / Math.max(box.x1 - box.x0, box.y1 - box.y0)))
+      const c = document.createElement('canvas')
+      c.width = Math.max(1, Math.ceil((box.x1 - box.x0) * k))
+      c.height = Math.max(1, Math.ceil((box.y1 - box.y0) * k))
+      const ctx = c.getContext('2d')!
+      ctx.translate(-box.x0 * k, -box.y0 * k)
+      for (const [i, p] of set.entries()) {
+        // the lowest keeps its blend mode as the merged layer's own; within the set it is the base
+        await paintPiece(ctx, i === 0 ? { ...p, blend: 'normal' } : p, k, set.slice(i + 1).filter((q) => q.knockout), false)
+      }
+      const merged: CanvasPiece = {
+        id: newId(),
+        src: c.toDataURL('image/png'),
+        x: (box.x0 + box.x1) / 2,
+        y: (box.y0 + box.y1) / 2,
+        scale: (box.x1 - box.x0) / 500,
+        rotation: 0,
+        w: c.width,
+        h: c.height,
+        title: 'Merged layers',
+        blend: set[0].blend,
+        knockout: set.every((p) => p.knockout) || undefined,
+      }
+      const cur = canvasStore.get(id)
+      if (!cur) return
+      const ids = new Set(set.map((p) => p.id))
+      snapshot()
+      canvasStore.update(id, { pieces: cur.pieces.flatMap((p) => (p.id === set[0].id ? [merged] : ids.has(p.id) ? [] : [p])) })
+      setFxOpen(false)
+      setSelected([merged.id])
+      say(`${set.length} layers merged into one image. Undo brings them back.`)
+    } catch (e) {
+      say('Could not merge: ' + (e as Error).message)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   // `light` draws from the on-screen images instead of fetching each full-resolution original
   const renderCanvas = useCallback(async (scale = exportScale, light = false): Promise<HTMLCanvasElement> => {
     if (!doc) throw new Error('no canvas')
@@ -1465,39 +1698,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       ctx.fillRect(0, 0, W, H)
     }
     const k = W / CANVAS_W
-    for (const [index, p] of doc.pieces.entries()) {
-      // prefer the full-resolution original; fall back to the on-screen source if it won't load
-      const img = (p.hi && !light ? await loadImage(p.hi) : null) || (await loadImage(p.src))
-      if (!img) continue
-      const size = pieceSize(p)
-      const wpx = size.w * k
-      const hpx = size.h * k
-      let drawSrc: CanvasImageSource = wpx > img.naturalWidth * 1.8 ? upscale(img, Math.round(wpx), Math.round((wpx * p.h) / p.w)) : img
-      // what the piece is cut down to: its own erasing, and the outlines of any knockout pieces
-      // above it, worked out again at this export's size so the edge is as sharp as the rest
-      const tops = knockersAbove(doc.pieces, index)
-      const cut: string | HTMLCanvasElement | undefined = tops.length ? await knockMask(p, tops, Math.max(64, Math.min(4000, Math.round(Math.max(wpx, hpx)))), outlineOf) : maskOf(p)
-      if (hasFx(p.fx)) {
-        // run the effects again at the size this export shows the piece, so dots and grain are
-        // drawn sharp rather than enlarged from the on-screen preview
-        const base = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
-        drawSrc = applyFx(base, p.fx, fxRefWidth(p.scale))
-      } else if (cut) {
-        // erased and knocked-out parts are left out; the image itself still has them
-        drawSrc = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
-      }
-      ctx.imageSmoothingQuality = 'high'
-      ctx.save()
-      ctx.translate(p.x * k, p.y * k)
-      ctx.rotate((p.rotation * Math.PI) / 180)
-      if (p.flipH) ctx.scale(-1, 1)
-      ctx.globalCompositeOperation = (p.blend && p.blend !== 'normal' ? p.blend : 'source-over') as GlobalCompositeOperation
-      ctx.globalAlpha = p.opacity ?? 1
-      ctx.drawImage(drawSrc, -wpx / 2, -hpx / 2, wpx, hpx)
-      ctx.globalCompositeOperation = 'source-over'
-      ctx.globalAlpha = 1
-      ctx.restore()
-    }
+    for (const [index, p] of doc.pieces.entries()) await paintPiece(ctx, p, k, knockersAbove(doc.pieces, index), light)
     return c
   }, [doc, exportScale])
 
@@ -1505,7 +1706,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const thumbKey = useRef('')
   useEffect(() => {
     if (!doc || !doc.pieces.length) return
-    const key = JSON.stringify([doc.pieces.map((p) => [p.id, placeKey(p), p.src.length, p.mask?.length, p.fx, p.blend, p.opacity, p.knockout, p.knockTrap]), doc.background, doc.aspect, doc.bgRotate])
+    const key = JSON.stringify([doc.pieces.map((p) => [p.id, placeKey(p), srcId(p.src), p.mask ? srcId(p.mask) : '', p.fx, p.blend, p.opacity, p.knockout, p.knockTrap]), doc.background, doc.aspect, doc.bgRotate])
     if (!thumbKey.current) thumbKey.current = doc.thumb ? key : '' // already has one for how it was left
     if (key === thumbKey.current) return
     const timer = window.setTimeout(async () => {
@@ -1776,7 +1977,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
 
   // With no effects yet, the panel starts from the layer's own colour when it has one (lettering
   // or a shape), so a halftone of orange text comes out orange rather than black.
-  const ownInk = one?.text ? one.text.color : one?.shape ? (isLinear(one.shape.kind) || !one.shape.filled ? one.shape.stroke : one.shape.fill) : null
+  const ownInk = ownInkOf(one)
   const fxStart: PieceFx = ownInk ? { ...FX_DEFAULTS, tex: { ...FX_DEFAULTS.tex, ink: ownInk }, ht: { ...FX_DEFAULTS.ht, ink: ownInk } } : FX_DEFAULTS
   const sizeKey = doc.size
     ? SIZE_PRESETS.find((x) => sameSize(x.size, doc.size))?.key ?? 'custom'
@@ -1817,6 +2018,14 @@ export default function CanvasStudio({ id, onClose }: Props) {
         className={'stage canvas-stage' + (spaceHeld ? ' space-pan' : '') + (panning ? ' panning' : '')}
         ref={stageRef}
         onPointerDownCapture={onStagePointerDownCapture}
+        onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; if (!dropping) setDropping(true) } }}
+        onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropping(false) }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return
+          e.preventDefault()
+          setDropping(false)
+          void addUploads([...e.dataTransfer.files], clientToCanvas(e.clientX, e.clientY))
+        }}
         style={{ touchAction: 'none', overflow: 'hidden', background: '#2a2925' }}
         onPointerDown={onStagePointerDown}
         onPointerMove={onPointerMove}
@@ -1824,6 +2033,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         onPointerCancel={endGesture}
       >
         {busy && <div className="busy-pill" style={{ position: 'absolute', zIndex: 5 }}>{busy}</div>}
+        {dropping && <div className="drop-veil"><span>Drop images to add them to the canvas</span></div>}
         {dropper && (
           <div
             className="dropper-veil"
@@ -1948,7 +2158,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
             props={shapeEdit.props}
             isNew={shapeEdit.isNew}
             onChange={changeShape}
-            onDone={() => setShapeEdit(null)}
+            onDone={finishShape}
             onCancel={cancelShape}
             onEffects={() => { setShapeEdit(null); setFxOpen(true) }}
           />
@@ -2053,7 +2263,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           </select>
           <button className="btn small" onClick={saveToEdits} disabled={!!busy || !doc.pieces.length}>Save to Edits</button>
         </div>
-        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it or hold space and drag anywhere to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · layers snap to each other and the canvas as you drag (hold ⌘ to turn that off) · shift+drag a corner stretches · double-click text or a shape to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
+        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it or hold space and drag anywhere to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · layers snap to each other and the canvas as you drag (hold ⌘ to turn that off) · shift+drag a corner stretches · double-click text or a shape to edit it · arrows nudge · ⌘C ⌘V copy and paste layers · drop or paste images to add them · [ ] reorder · ⌫ removes</p>
         {selPieces.length > 0 && (
           <div className="chips" style={{ margin: '6px 0 0' }}>
             <span className="faint" style={{ fontSize: 11, alignSelf: 'center', flex: '0 0 auto' }}>
@@ -2079,7 +2289,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
                   max={1}
                   step={0.05}
                   value={one?.opacity ?? 1}
-                  onChange={(e) => mutateSel(() => ({ opacity: Number(e.target.value) }))}
+                  onChange={(e) => mutateSel(() => ({ opacity: Number(e.target.value) }), 'opacity')}
                 />
                 <span>{Math.round((one?.opacity ?? 1) * 100)}%</span>
               </label>
@@ -2119,7 +2329,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
             {allKnock && (
               <label className="opacity-ctl" title="How far the layers below carry on under this layer's edge. A little overlap hides any sliver of paper where they meet.">
                 <span style={{ flex: '0 0 auto' }}>Overlap</span>
-                <input type="range" min={0} max={12} step={0.5} value={selPieces[0].knockTrap || 0} onChange={(e) => mutateSel(() => ({ knockTrap: Number(e.target.value) || undefined }))} />
+                <input type="range" min={0} max={12} step={0.5} value={selPieces[0].knockTrap || 0} onChange={(e) => mutateSel(() => ({ knockTrap: Number(e.target.value) || undefined }), 'overlap')} />
                 <span>{selPieces[0].knockTrap || 0}</span>
               </label>
             )}
@@ -2151,6 +2361,14 @@ export default function CanvasStudio({ id, onClose }: Props) {
             <button className="btn small" onClick={() => mutateSel((p) => ({ flipH: !p.flipH }))}>Flip</button>
             <button className="btn small" onClick={() => mutateSel(() => ({ rotation: 0 }))}>Straighten</button>
             <button className="btn small" onClick={duplicateSel}>Duplicate</button>
+            <button
+              className="btn small"
+              onClick={() => void mergeSel()}
+              disabled={!!busy || (selPieces.length === 1 && doc.pieces[0]?.id === selPieces[0].id)}
+              title={selPieces.length > 1 ? 'Flatten the selected layers into one image layer' : 'Flatten this layer into the one under it, as a single image layer'}
+            >
+              {selPieces.length > 1 ? `Merge ${selPieces.length} layers` : 'Merge down'}
+            </button>
             <button className="btn small" onClick={() => reorderSel(1)}>Forward</button>
             <button className="btn small" onClick={() => reorderSel(-1)}>Back</button>
             <button className="btn small" onClick={() => selPieces.forEach((p) => toggleLock(p.id))}>
@@ -2204,7 +2422,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           onClose={() => setBgPicker(false)}
         />
       )}
-      {picker && <AddPicker onAdd={addFromItem} onUpload={addUpload} onClose={() => setPicker(false)} />}
+      {picker && <AddPicker onAdd={addFromItem} onUpload={(fs) => void addUploads(fs)} onClose={() => setPicker(false)} />}
       {menu && (
         <CanvasMenu
           currentId={id}
@@ -2282,7 +2500,7 @@ function AlignIcon({ mode }: { mode: AlignMode }) {
   )
 }
 
-function AddPicker({ onAdd, onUpload, onClose }: { onAdd: (i: Item) => void; onUpload: (f: File) => void; onClose: () => void }) {
+function AddPicker({ onAdd, onUpload, onClose }: { onAdd: (i: Item) => void; onUpload: (f: File[]) => void; onClose: () => void }) {
   const [boards, setBoards] = useState<Board[]>(boardStore.list())
   useEffect(() => boardStore.subscribe(() => setBoards(boardStore.list())), [])
   const ordered = useMemo(() => {
@@ -2300,7 +2518,7 @@ function AddPicker({ onAdd, onUpload, onClose }: { onAdd: (i: Item) => void; onU
           <span className="label" style={{ margin: 0 }}>Add image</span>
           <label className="btn small">
             Upload
-            <input type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) { onUpload(f); onClose() } }} />
+            <input type="file" accept="image/*" multiple hidden onChange={(e) => { const fs = [...(e.target.files || [])]; if (fs.length) { onUpload(fs); onClose() } }} />
           </label>
         </div>
         <div className="picker-scroll">

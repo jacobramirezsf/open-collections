@@ -4,6 +4,7 @@
 import { useState } from 'react'
 import { PAPER_SHEETS, paperUrl, sheetDef } from '../lib/papers'
 import { GARMENTS, findGarment, garmentUrl } from '../lib/garments'
+import { METALLICS } from '../lib/palettes'
 
 export const isSheetValue = (v: string) => v.startsWith('img:') || v.startsWith('garment:')
 
@@ -125,6 +126,16 @@ export default function BackgroundPicker({ value, color, rotate, onPick, onColor
               <span className="bg-thumb bg-thumb-checker" />
               <span className="bg-name">Transparent</span>
             </button>
+          </div>
+
+          <h4 className="picker-h">Metallic colours</h4>
+          <div className="bg-grid">
+            {METALLICS.map((m) => (
+              <button key={m.hex} className={'bg-tile' + (value.toLowerCase() === m.hex ? ' sel' : '')} onClick={() => { onColor(m.hex); onClose() }} title={`${m.name} · ${m.hex}`}>
+                <span className="bg-thumb" style={{ background: m.hex }} />
+                <span className="bg-name">{m.name}</span>
+              </button>
+            ))}
           </div>
 
           {(['paper', 'edge', 'fabric', 'material'] as const).map((group) => (

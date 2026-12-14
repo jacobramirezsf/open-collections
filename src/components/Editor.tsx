@@ -17,6 +17,7 @@ import {
 } from '../lib/textures'
 import { PAPER_SHEETS, paperUrl, sheetDef } from '../lib/papers'
 import MaskTool from './MaskTool'
+import ColorInput from './ColorInput'
 import CropTool from './CropTool'
 import { backgroundImageUrl, isContainedBackground, isSheetValue } from './BackgroundPicker'
 import { useBodyLock } from './Panels'
@@ -807,25 +808,25 @@ export default function Editor({ item, onClose, standalone }: Props) {
               {colorSlots.includes('ink') && (
                 <div>
                   <span className="label">Ink</span>
-                  <input type="color" value={tex.ink} onChange={(e) => setTex((t) => ({ ...t, ink: e.target.value }))} />
+                  <ColorInput value={tex.ink} onChange={(e) => setTex((t) => ({ ...t, ink: e.target.value }))} />
                 </div>
               )}
               {colorSlots.includes('ink2') && (
                 <div>
                   <span className="label">Ink 2</span>
-                  <input type="color" value={tex.ink2} onChange={(e) => setTex((t) => ({ ...t, ink2: e.target.value }))} />
+                  <ColorInput value={tex.ink2} onChange={(e) => setTex((t) => ({ ...t, ink2: e.target.value }))} />
                 </div>
               )}
               {colorSlots.includes('ink3') && (
                 <div>
                   <span className="label">Ink 3</span>
-                  <input type="color" value={tex.ink3} onChange={(e) => setTex((t) => ({ ...t, ink3: e.target.value }))} />
+                  <ColorInput value={tex.ink3} onChange={(e) => setTex((t) => ({ ...t, ink3: e.target.value }))} />
                 </div>
               )}
               {colorSlots.includes('ink4') && (
                 <div>
                   <span className="label">Ink 4</span>
-                  <input type="color" value={tex.ink4} onChange={(e) => setTex((t) => ({ ...t, ink4: e.target.value }))} />
+                  <ColorInput value={tex.ink4} onChange={(e) => setTex((t) => ({ ...t, ink4: e.target.value }))} />
                 </div>
               )}
               {(stack.includes('riso4') || stack.includes('riso3')) && (
@@ -894,8 +895,7 @@ export default function Editor({ item, onClose, standalone }: Props) {
                         </optgroup>
                       </select>
                       {!paperTex.startsWith('img:') && activePaper !== 'transparent' && (
-                        <input
-                          type="color"
+                        <ColorInput
                           aria-label="Background colour"
                           value={activePaper}
                           onChange={(e) => {
@@ -958,7 +958,7 @@ export default function Editor({ item, onClose, standalone }: Props) {
               </div>
               <div className="ctl">
                 <span className="label">Halftone ink</span>
-                <input type="color" value={params.ink} onChange={(e) => set('ink', e.target.value)} />
+                <ColorInput value={params.ink} onChange={(e) => set('ink', e.target.value)} />
               </div>
               <div className="ctl">
                 <span className="label">Halftone invert</span>

@@ -260,7 +260,10 @@ export async function renderTextPiece(raw: TextProps): Promise<HTMLCanvasElement
   // lines for straight text: as typed, or broken at the wrap width
   const lines: string[] = []
   if (p.shape === 'straight') {
-    const max = (p.wrap || 0) > 0 ? (p.wrap as number) * FONT_PX : 0
+    // A line too long to draw in one piece is broken for you, at a width that still fits, rather
+    // than refused: pasting a paragraph in should give a paragraph.
+    const widest = Math.max(0, ...(value || ' ').split('\n').map((l) => widthOf(l)))
+    const max = (p.wrap || 0) > 0 ? (p.wrap as number) * FONT_PX : widest > 6400 ? 6000 : 0
     for (const para of (value || ' ').split('\n')) {
       if (!max) {
         lines.push(para)

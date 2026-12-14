@@ -32,9 +32,29 @@ export function applyFx(base: HTMLCanvasElement, fx: PieceFx, refWidth: number):
   return cur
 }
 
+// A short stand-in for an image source, for telling renders apart. Long data: URLs are hashed in
+// full. (They used to be told apart by their length and their two ends, but two drawings of the
+// same shape in different colours can match on all three, and the second was then never redrawn.)
+const ids = new Map<string, string>()
+export function srcId(src: string): string {
+  if (src.length <= 200) return src
+  let id = ids.get(src)
+  if (!id) {
+    let a = 0x811c9dc5
+    let b = 0x1505
+    for (let i = 0; i < src.length; i++) {
+      const c = src.charCodeAt(i)
+      a = Math.imul(a ^ c, 0x01000193)
+      b = (Math.imul(b, 33) + c) | 0
+    }
+    id = `${src.length}:${(a >>> 0).toString(36)}:${(b >>> 0).toString(36)}`
+    if (ids.size > 200) ids.clear()
+    ids.set(src, id)
+  }
+  return id
+}
+
 // identifies a rendered result: same key, same pixels
-export function fxKey(src: string, fx: PieceFx, scale: number): string {
-  // long data URLs are told apart by their length and both ends rather than hashed whole
-  const s = src.length > 200 ? `${src.length}:${src.slice(0, 48)}:${src.slice(-48)}` : src
-  return `${s}|${scale.toFixed(2)}|${JSON.stringify(fx)}`
+export function fxKey(src: string, mask: string | undefined, fx: PieceFx, scale: number): string {
+  return `${srcId(src)}|${mask ? srcId(mask) : ''}|${scale.toFixed(2)}|${JSON.stringify(fx)}`
 }
