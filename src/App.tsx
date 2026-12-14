@@ -10,7 +10,8 @@ import Grid from './components/Grid'
 import Viewer from './components/Viewer'
 import ContactSheet from './components/ContactSheet'
 import CanvasStudio from './components/CanvasStudio'
-import { openNewCanvas } from './lib/canvas'
+import { openNewCanvas, workedCanvases } from './lib/canvas'
+import CanvasPicker from './components/CanvasPicker'
 import Intro, { introSeen, markIntroSeen } from './components/Intro'
 import Admin from './components/Admin'
 import SavePrompt from './components/SavePrompt'
@@ -82,6 +83,11 @@ export default function App() {
   const lastClick = useRef<number | null>(null)
   const [viewerIndex, setViewerIndex] = useState<number | null>(null)
   const [panel, setPanel] = useState<'boards' | 'sources' | 'account' | null>(null)
+  const [canvasPick, setCanvasPick] = useState(false)
+  const openCanvas = (cid: string) => {
+    location.hash = `#/canvas/${cid}`
+    setView({ kind: 'canvas', id: cid })
+  }
   const [auth, setAuth] = useState<AuthState>({ user: null, syncing: false, error: null })
   const [savePop, setSavePop] = useState<{ items: Item[]; anchor: HTMLElement | null } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -444,9 +450,9 @@ export default function App() {
             <button
               className="btn"
               onClick={() => {
-                const d = openNewCanvas()
-                location.hash = `#/canvas/${d.id}`
-                setView({ kind: 'canvas', id: d.id })
+                // with canvases to come back to, ask which; otherwise go straight to a blank one
+                if (workedCanvases().length) setCanvasPick(true)
+                else openCanvas(openNewCanvas().id)
               }}
             >
               Canvas
@@ -655,6 +661,13 @@ export default function App() {
             void signOut()
             say('Signed out. Boards stay in this browser.')
           }}
+        />
+      )}
+      {canvasPick && (
+        <CanvasPicker
+          onClose={() => setCanvasPick(false)}
+          onOpen={(cid) => { setCanvasPick(false); openCanvas(cid) }}
+          onNew={() => { setCanvasPick(false); openCanvas(openNewCanvas().id) }}
         />
       )}
       {panel === 'boards' && (

@@ -41,6 +41,8 @@ export interface Item {
 
   contentType: ContentType
   files: ItemFile[] // downloadable files (images and/or 3D formats)
+
+  canvasId?: string // a picture saved from a canvas: the canvas it came from, so it can be reopened and edited
 }
 
 export interface SourceInfo {

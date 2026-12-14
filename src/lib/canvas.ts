@@ -1,5 +1,6 @@
 import type { TextProps } from './textpiece'
 import type { PieceFx } from './piecefx'
+import type { ShapeProps } from './shapepiece'
 import { IDB_PREFIX, deleteBlob, getBlob, listKeys, putBlob, resolveRef } from './blobstore'
 import { uploadEdit } from './api'
 
@@ -44,6 +45,7 @@ export interface CanvasPiece {
   title?: string
   hi?: string // full-resolution source, used only when exporting
   text?: TextProps // set when this piece is lettering, so it stays re-editable
+  shape?: ShapeProps // set when this piece is a drawn shape, likewise
   locked?: boolean // pinned in place: not draggable or marquee-selectable on the artboard
   blend?: BlendMode // how this piece mixes with what is underneath it
   opacity?: number // 0..1, defaults to 1
@@ -53,6 +55,10 @@ export interface CanvasPiece {
   // What has been erased, as an image whose alpha says what still shows. The source is never cut
   // into, so erased parts can be painted back at any time.
   mask?: string
+  // Knockout: this piece clears every layer under it out of its own outline, so its ink lands on
+  // clean paper instead of on top of theirs. Nothing is erased; the layers below are only masked.
+  knockout?: boolean
+  knockTrap?: number // how far the layers below still run in under this piece's edge, in canvas units
   cloud?: CloudCopy // a copy of the source on the signed-in account, so the canvas opens on other devices
   maskCloud?: CloudCopy
 }
@@ -73,6 +79,7 @@ export interface CanvasDoc {
   background: string // css colour, 'transparent', 'img:<sheet>' or 'garment:<piece>/<colour>'
   bgRotate?: number // 0/90/180/270, for sheets
   pieces: CanvasPiece[]
+  thumb?: string // a small picture of the canvas, for lists of canvases
   createdAt: number
   updatedAt: number
 }
@@ -467,6 +474,9 @@ export function openNewCanvas(): CanvasDoc {
   const blank = docs.find((d) => !d.pieces.length && d.updatedAt === d.createdAt)
   return blank || canvasStore.create()
 }
+
+// canvases with something on them: the ones worth offering to reopen
+export const workedCanvases = (): CanvasDoc[] => docs.filter((d) => d.pieces.length > 0)
 
 // last-opened canvas, so the toolbar button returns you to the one you were working on
 const LAST_KEY = 'open-collections:last-canvas'

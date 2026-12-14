@@ -5,6 +5,7 @@ import { downloadItem, saveBlob, zipItems } from '../lib/zip'
 import { ModelIcon } from './Grid'
 import { useBodyLock } from './Panels'
 import Editor from './Editor'
+import { canvasStore } from '../lib/canvas'
 
 interface Props {
   items: Item[]
@@ -183,6 +184,12 @@ export default function Viewer({ items, index, onClose, onNav, onSave, onSimilar
             <span className={'rights ' + rightsClass(item)} title={item.licenseUrl || undefined}>{item.rightsLabel}</span>
           </div>
           {dlError && <p style={{ color: 'var(--danger)', fontSize: 12, margin: '8px 0 0' }}>{dlError}</p>}
+          {item.canvasId && canvasStore.get(item.canvasId) && (
+            <div className="canvas-link">
+              <button className="btn primary" onClick={() => { location.hash = `#/canvas/${item.canvasId}` }}>Keep editing in Canvas</button>
+              <span className="faint">This picture was saved from a canvas. Open the canvas to change its layers; “Edit” below works on the flat picture.</span>
+            </div>
+          )}
           <div className="actions">
             {!is3d && (
               <button

@@ -9,6 +9,8 @@ import { FX_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '..
 import MaskTool, { maskWorkSize, type MaskContext } from './MaskTool'
 import FxPanel from './CanvasFx'
 import TextPanel from './TextPanel'
+import ShapePanel from './ShapePanel'
+import { SHAPE_DEFAULTS, isLinear, renderShape, type ShapeProps } from '../lib/shapepiece'
 import BackgroundPicker, { backgroundImageUrl, backgroundLabel, isContainedBackground, isSheetValue } from './BackgroundPicker'
 import { isLocalUrl, proxyImageUrl, uploadEdit } from '../lib/api'
 import { saveImage } from '../lib/save'
@@ -74,8 +76,8 @@ function toWidth(img: HTMLImageElement, w: number): HTMLCanvasElement {
 const maskOf = (p: { mask?: string }) => (p.mask && !isMissingSrc(p.mask) ? p.mask : undefined)
 
 // cut a canvas down to what a mask's alpha lets through
-async function applyMask(c: HTMLCanvasElement, mask?: string): Promise<HTMLCanvasElement> {
-  const m = mask ? await loadImage(mask) : null
+async function applyMask(c: HTMLCanvasElement, mask?: string | HTMLCanvasElement | null): Promise<HTMLCanvasElement> {
+  const m = typeof mask === 'string' ? await loadImage(mask) : mask
   if (!m) return c
   const ctx = c.getContext('2d')!
   ctx.globalCompositeOperation = 'destination-in'
@@ -83,6 +85,71 @@ async function applyMask(c: HTMLCanvasElement, mask?: string): Promise<HTMLCanva
   ctx.drawImage(m, 0, 0, c.width, c.height)
   ctx.globalCompositeOperation = 'source-over'
   return c
+}
+
+// what places a piece on the canvas; two pieces that agree on all of it overlap the same way
+const placeKey = (p: CanvasPiece) => [p.x, p.y, p.scale, p.rotation, p.flipH ? 1 : 0, p.stretch ?? 1, p.w, p.h].map((n) => Math.round(n * 100) / 100).join(',')
+
+// Knockout mask for one piece: everything of it that shows once the knockout pieces above it have
+// cleared their outlines out of it. Returned in the piece's own frame (white where it shows), with
+// the piece's own erasing folded in, so it can be used wherever a plain mask is.
+//
+// `outline(q)` gives a knockout piece's silhouette: its image, less whatever has been erased from
+// it. The outline is what clears the layer below, not the ink an effect later draws inside it,
+// which is the point: a halftone's dots must not let the lower layer show between them.
+async function knockMask(p: CanvasPiece, tops: CanvasPiece[], long: number, outline: (q: CanvasPiece) => Promise<HTMLCanvasElement | null>): Promise<HTMLCanvasElement> {
+  const size = pieceSize(p)
+  const k = long / Math.max(size.w, size.h) // pixels per canvas unit
+  const W = Math.max(2, Math.round(size.w * k))
+  const H = Math.max(2, Math.round(size.h * k))
+  const out = document.createElement('canvas')
+  out.width = W
+  out.height = H
+  const ctx = out.getContext('2d')!
+  ctx.fillStyle = '#fff'
+  ctx.fillRect(0, 0, W, H)
+  const hole = document.createElement('canvas')
+  hole.width = W
+  hole.height = H
+  const hc = hole.getContext('2d')!
+  for (const q of tops) {
+    const sil = await outline(q)
+    if (!sil) continue
+    const qs = pieceSize(q)
+    hc.setTransform(1, 0, 0, 1, 0, 0)
+    hc.globalCompositeOperation = 'source-over'
+    hc.clearRect(0, 0, W, H)
+    // canvas units → this piece's own pixels, then the upper piece placed as it is on the canvas
+    hc.translate(W / 2, H / 2)
+    hc.scale((W / size.w) * (p.flipH ? -1 : 1), H / size.h)
+    hc.rotate((-p.rotation * Math.PI) / 180)
+    hc.translate(q.x - p.x, q.y - p.y)
+    hc.rotate((q.rotation * Math.PI) / 180)
+    if (q.flipH) hc.scale(-1, 1)
+    hc.imageSmoothingQuality = 'high'
+    hc.drawImage(sil, -qs.w / 2, -qs.h / 2, qs.w, qs.h)
+    hc.setTransform(1, 0, 0, 1, 0, 0)
+    // Overlap (a printer's trap): pull the hole's edge inward, so the lower layer carries on a
+    // little way under the upper one and no sliver of paper shows where they meet. The hole is
+    // kept only where it still covers itself when nudged in every direction.
+    const trap = Math.max(0, q.knockTrap || 0)
+    if (trap > 0) {
+      const base = document.createElement('canvas')
+      base.width = W
+      base.height = H
+      base.getContext('2d')!.drawImage(hole, 0, 0)
+      hc.globalCompositeOperation = 'destination-in'
+      for (let i = 0; i < 16; i++) {
+        const a = (i * Math.PI) / 8
+        hc.drawImage(base, Math.cos(a) * trap * (W / size.w), Math.sin(a) * trap * (H / size.h))
+      }
+      hc.globalCompositeOperation = 'source-over'
+    }
+    ctx.globalCompositeOperation = 'destination-out'
+    ctx.drawImage(hole, 0, 0)
+    ctx.globalCompositeOperation = 'source-over'
+  }
+  return applyMask(out, maskOf(p))
 }
 
 // CSS for showing an image through its mask; `fit` matches how the image itself is fitted
@@ -138,9 +205,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const [exportScale, setExportScale] = useState(2)
   // lettering being set: `before` is the layer list to go back to if it is cancelled
   const [textEdit, setTextEdit] = useState<null | { id: string; props: TextProps; isNew: boolean; before: string }>(null)
+  const [shapeEdit, setShapeEdit] = useState<null | { id: string; props: ShapeProps; isNew: boolean; before: string }>(null)
   const [fxOpen, setFxOpen] = useState(false)
   const [fxUrls, setFxUrls] = useState<Record<string, { key: string; url: string }>>({}) // rendered effects, by piece
   const [fxBusy, setFxBusy] = useState(false)
+  const [knockUrls, setKnockUrls] = useState<Record<string, { key: string; url: string }>>({}) // knockout masks, by the piece they cut into
   const [bgPicker, setBgPicker] = useState(false)
   const [erasing, setErasing] = useState<null | { id: string; canvas: HTMLCanvasElement; display?: HTMLCanvasElement; mask: HTMLCanvasElement | null }>(null)
   const [saveState, setSaveState] = useState<CanvasSaveState>(canvasStore.saveState())
@@ -759,6 +828,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (e.key === 'Escape') {
         if (picker || menu) return // their backdrops handle it
         if (textEdit) finishText()
+        else if (shapeEdit) setShapeEdit(null)
         else if (fxOpen) setFxOpen(false)
         else if (selected.length) setSelected([])
         else onClose()
@@ -937,6 +1007,139 @@ export default function CanvasStudio({ id, onClose }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected, doc?.pieces.length])
 
+  // ---- shapes ----
+  // A shape is drawn to an image from its settings, the way lettering is, and redrawn in place
+  // as the panel changes them. Drawing is immediate, so there is nothing to wait for.
+  const shapePatch = (p: CanvasPiece, shape: ShapeProps): Partial<CanvasPiece> => {
+    const c = renderShape(shape)
+    return { src: c.toDataURL('image/png'), w: c.width, h: c.height, shape, stretch: undefined }
+  }
+  const addShape = () => {
+    if (!doc) return
+    const before = JSON.stringify(doc.pieces)
+    snapshot()
+    const props = { ...SHAPE_DEFAULTS }
+    const base = { id: newId(), src: '', x: CANVAS_W / 2, y: canvasH / 2, scale: 0.5, rotation: 0, w: 1, h: 1, title: 'Shape', freeAspect: true }
+    const piece: CanvasPiece = { ...base, ...shapePatch(base, props) }
+    canvasStore.update(id, { pieces: [...doc.pieces, piece] })
+    setSelected([piece.id])
+    setFxOpen(false)
+    setShapeEdit({ id: piece.id, props, isNew: true, before })
+  }
+  const editShape = (p: CanvasPiece) => {
+    if (!doc || !p.shape || p.locked) return
+    snapshot()
+    setSelected([p.id])
+    setFxOpen(false)
+    setShapeEdit({ id: p.id, props: { ...SHAPE_DEFAULTS, ...p.shape }, isNew: false, before: JSON.stringify(doc.pieces) })
+  }
+  const changeShape = (props: ShapeProps) => {
+    if (!shapeEdit) return
+    const cur = canvasStore.get(id)
+    const piece = cur?.pieces.find((p) => p.id === shapeEdit.id)
+    if (!cur || !piece) return
+    // the proportions are whatever the piece has been dragged to on the canvas
+    const next = { ...props, ratio: piece.shape?.ratio ?? props.ratio }
+    setShapeEdit({ ...shapeEdit, props: next })
+    canvasStore.update(id, { pieces: cur.pieces.map((p) => (p.id === shapeEdit.id ? { ...p, ...shapePatch(p, next) } : p)) })
+  }
+  const cancelShape = () => {
+    if (!shapeEdit) return
+    canvasStore.update(id, { pieces: JSON.parse(shapeEdit.before) })
+    history.current.pop()
+    if (shapeEdit.isNew) setSelected([])
+    setShapeEdit(null)
+  }
+  useEffect(() => {
+    if (!shapeEdit) return
+    const still = doc?.pieces.some((p) => p.id === shapeEdit.id)
+    if (!still || selected.length !== 1 || selected[0] !== shapeEdit.id) setShapeEdit(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, doc?.pieces.length])
+  // Stretching a shape would stretch its outline with it, thick one way and thin the other. So
+  // once a stretch is let go the shape is drawn again at its new proportions, outline even.
+  useEffect(() => {
+    if (!doc) return
+    const timer = window.setTimeout(() => {
+      const cur = canvasStore.get(id)
+      if (!cur || gesture.current) return
+      let changed = false
+      const pieces = cur.pieces.map((p) => {
+        if (!p.shape || !p.stretch || p.stretch === 1 || isLinear(p.shape.kind)) return p
+        changed = true
+        return { ...p, ...shapePatch(p, { ...p.shape, ratio: p.w / p.h / p.stretch }) }
+      })
+      if (changed) canvasStore.update(id, { pieces })
+    }, 120)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc])
+
+  // ---- knockout ----
+  // A piece set to knock out clears its outline from every layer under it. Each layer that is cut
+  // into gets a mask worked out from where the pieces sit, redone whenever any of them moves, and
+  // used in place of its plain erase mask everywhere the piece is drawn.
+  const knockLive = useRef<Record<string, { key: string; url: string }>>({})
+  const knockRun = useRef(0)
+  const outlines = useRef(new Map<string, Promise<HTMLCanvasElement | null>>())
+  // a knockout piece's silhouette: its image at a working size, less what was erased from it
+  const outlineOf = (q: CanvasPiece) => {
+    const k = q.src + '|' + (maskOf(q) || '')
+    let o = outlines.current.get(k)
+    if (!o) {
+      o = loadImage(q.src).then((im) => (im ? applyMask(toWidth(im, Math.max(1, Math.round(im.naturalWidth * Math.min(1, 1000 / Math.max(im.naturalWidth, im.naturalHeight))))), maskOf(q)) : null))
+      outlines.current.set(k, o)
+      if (outlines.current.size > 24) outlines.current.delete(outlines.current.keys().next().value!)
+    }
+    return o
+  }
+  const knockersAbove = (pieces: CanvasPiece[], i: number) => pieces.slice(i + 1).filter((q) => q.knockout && !isMissingSrc(q.src))
+  useEffect(() => {
+    if (!doc) return
+    const pieces = doc.pieces
+    const timer = window.setTimeout(async () => {
+      const run = ++knockRun.current
+      const next = { ...knockLive.current }
+      const want = new Map<string, { p: CanvasPiece; tops: CanvasPiece[]; key: string }>()
+      pieces.forEach((p, i) => {
+        const tops = knockersAbove(pieces, i)
+        if (!tops.length || isMissingSrc(p.src)) return
+        const key = [placeKey(p), maskOf(p) || '', ...tops.map((q) => `${q.id}:${placeKey(q)}:${q.knockTrap || 0}:${q.src.length}:${q.src.slice(-24)}:${maskOf(q) || ''}`)].join('|')
+        want.set(p.id, { p, tops, key })
+      })
+      let dirty = false
+      for (const pid of Object.keys(next)) {
+        if (!want.has(pid)) {
+          URL.revokeObjectURL(next[pid].url)
+          delete next[pid]
+          dirty = true
+        }
+      }
+      for (const [pid, w] of want) {
+        if (next[pid]?.key === w.key) continue
+        try {
+          const c = await knockMask(w.p, w.tops, 1200, outlineOf)
+          const blob: Blob | null = await new Promise((r) => c.toBlob(r, 'image/png'))
+          if (run !== knockRun.current) return
+          if (!blob) continue
+          if (next[pid]) URL.revokeObjectURL(next[pid].url)
+          next[pid] = { key: w.key, url: URL.createObjectURL(blob) }
+          dirty = true
+        } catch (e) {
+          console.warn('knockout mask failed', e)
+        }
+      }
+      if (dirty && run === knockRun.current) {
+        knockLive.current = next
+        setKnockUrls({ ...next })
+      }
+    }, 90)
+    return () => window.clearTimeout(timer)
+  }, [doc])
+  useEffect(() => () => Object.values(knockLive.current).forEach((v) => URL.revokeObjectURL(v.url)), [])
+  // the mask a piece is drawn through: with the knockouts above it when there are any
+  const effMask = (p: CanvasPiece) => knockUrls[p.id]?.url ?? maskOf(p)
+
   // ---- print effects on layers ----
   // The look is rendered from each piece's plain source and its recipe, and kept only for this
   // visit: nothing large is stored, and the recipe stays editable.
@@ -975,10 +1178,10 @@ export default function CanvasStudio({ id, onClose }: Props) {
       if (dirty) publish()
       for (const p of pieces) {
         if (!hasFx(p.fx)) continue
-        const key = fxKey(p.src + (maskOf(p) || ''), p.fx, p.scale)
+        const key = fxKey(p.src + (effMask(p) || ''), p.fx, p.scale)
         if (next[p.id]?.key === key) continue
         setFxBusy(true)
-        const base = await fxBase(p.src, maskOf(p))
+        const base = await fxBase(p.src, effMask(p))
         await new Promise((r) => setTimeout(r, 0)) // let the panel repaint between layers
         if (run !== fxRun.current) return
         if (!base) continue
@@ -997,14 +1200,14 @@ export default function CanvasStudio({ id, onClose }: Props) {
       setFxBusy(false)
     }, 140)
     return () => window.clearTimeout(timer)
-  }, [doc])
+  }, [doc, knockUrls])
   useEffect(() => () => Object.values(fxLive.current).forEach((v) => URL.revokeObjectURL(v.url)), [])
 
   // what a piece looks like right now: through its effects once they have rendered
   const fxShown = (p: CanvasPiece) => hasFx(p.fx) && !!fxUrls[p.id]
   const shownSrc = (p: CanvasPiece) => (fxShown(p) ? fxUrls[p.id].url : p.src)
   // the plain image is shown through its mask; an effect render already has the mask in it
-  const shownMask = (p: CanvasPiece, fit: '100% 100%' | 'contain' = '100% 100%') => (fxShown(p) ? {} : maskCss(maskOf(p), fit))
+  const shownMask = (p: CanvasPiece, fit: '100% 100%' | 'contain' = '100% 100%') => (fxShown(p) ? {} : maskCss(effMask(p), fit))
 
   const fxSession = useRef(0)
   const fxCommit = useRef(0)
@@ -1126,7 +1329,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
   }
 
   // ---- export ----
-  const renderCanvas = useCallback(async (scale = exportScale): Promise<HTMLCanvasElement> => {
+  // `light` draws from the on-screen images instead of fetching each full-resolution original
+  const renderCanvas = useCallback(async (scale = exportScale, light = false): Promise<HTMLCanvasElement> => {
     if (!doc) throw new Error('no canvas')
     const W = 2000 * scale
     const H = Math.round(W / doc.aspect)
@@ -1164,22 +1368,26 @@ export default function CanvasStudio({ id, onClose }: Props) {
       ctx.fillRect(0, 0, W, H)
     }
     const k = W / CANVAS_W
-    for (const p of doc.pieces) {
+    for (const [index, p] of doc.pieces.entries()) {
       // prefer the full-resolution original; fall back to the on-screen source if it won't load
-      const img = (p.hi ? await loadImage(p.hi) : null) || (await loadImage(p.src))
+      const img = (p.hi && !light ? await loadImage(p.hi) : null) || (await loadImage(p.src))
       if (!img) continue
       const size = pieceSize(p)
       const wpx = size.w * k
       const hpx = size.h * k
       let drawSrc: CanvasImageSource = wpx > img.naturalWidth * 1.8 ? upscale(img, Math.round(wpx), Math.round((wpx * p.h) / p.w)) : img
+      // what the piece is cut down to: its own erasing, and the outlines of any knockout pieces
+      // above it, worked out again at this export's size so the edge is as sharp as the rest
+      const tops = knockersAbove(doc.pieces, index)
+      const cut: string | HTMLCanvasElement | undefined = tops.length ? await knockMask(p, tops, Math.max(64, Math.min(4000, Math.round(Math.max(wpx, hpx)))), outlineOf) : maskOf(p)
       if (hasFx(p.fx)) {
         // run the effects again at the size this export shows the piece, so dots and grain are
         // drawn sharp rather than enlarged from the on-screen preview
-        const base = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), maskOf(p))
+        const base = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
         drawSrc = applyFx(base, p.fx, fxRefWidth(p.scale))
-      } else if (maskOf(p)) {
-        // erased parts are left out; the image itself still has them
-        drawSrc = await applyMask(toWidth(img, Math.max(1, Math.min(img.naturalWidth, Math.max(64, Math.round(wpx))))), maskOf(p))
+      } else if (cut) {
+        // erased and knocked-out parts are left out; the image itself still has them
+        drawSrc = await applyMask(toWidth(img, Math.max(64, Math.min(4000, Math.round(wpx)))), cut)
       }
       ctx.imageSmoothingQuality = 'high'
       ctx.save()
@@ -1195,6 +1403,32 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
     return c
   }, [doc, exportScale])
+
+  // A small picture of the canvas for the lists it appears in, redrawn a moment after it changes.
+  const thumbKey = useRef('')
+  useEffect(() => {
+    if (!doc || !doc.pieces.length) return
+    const key = JSON.stringify([doc.pieces.map((p) => [p.id, placeKey(p), p.src.length, p.mask?.length, p.fx, p.blend, p.opacity, p.knockout, p.knockTrap]), doc.background, doc.aspect, doc.bgRotate])
+    if (!thumbKey.current) thumbKey.current = doc.thumb ? key : '' // already has one for how it was left
+    if (key === thumbKey.current) return
+    const timer = window.setTimeout(async () => {
+      try {
+        const c = await renderCanvas(0.13, true)
+        const flat = document.createElement('canvas')
+        flat.width = c.width
+        flat.height = c.height
+        const ctx = flat.getContext('2d')!
+        ctx.fillStyle = '#f3f1e8'
+        ctx.fillRect(0, 0, flat.width, flat.height)
+        ctx.drawImage(c, 0, 0)
+        thumbKey.current = key
+        if (canvasStore.get(id)) canvasStore.update(id, { thumb: flat.toDataURL('image/jpeg', 0.72) })
+      } catch {
+        /* the list just shows it without a picture */
+      }
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [doc, id, renderCanvas])
 
   const exportImage = useCallback(() => {
     setBusy('Rendering…')
@@ -1254,7 +1488,9 @@ export default function CanvasStudio({ id, onClose }: Props) {
           url = IDB_PREFIX + key
         }
         const item: Item = {
-          id: `edits:${Date.now()}`,
+          // one entry per canvas: saving again updates its picture rather than adding another
+          id: `edits:canvas-${doc?.id}`,
+          canvasId: doc?.id,
           source: 'edits',
           sourceName: 'My edits',
           sourceUrl: '',
@@ -1282,7 +1518,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         boardStore.upsertItem(board.id, item)
         const failed = boardStore.lastPersistError()
         if (failed) throw new Error(failed)
-        say(user ? 'Saved to your Edits board' : 'Saved to Edits (this browser)')
+        say((user ? 'Saved to your Edits board' : 'Saved to Edits (this browser)') + '. Open it there and choose “Keep editing in Canvas” to come back to the layers.')
       } catch (e) {
         say('Save failed: ' + (e as Error).message)
       } finally {
@@ -1388,9 +1624,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const selFx = selPieces.find((p) => hasFx(p.fx))?.fx ?? FX_DEFAULTS
   const fxMixed = selPieces.length > 1 && new Set(selPieces.map((p) => JSON.stringify(hasFx(p.fx) ? p.fx : null))).size > 1
   const textPiece = textEdit ? doc.pieces.find((p) => p.id === textEdit.id) : undefined
-  const panel = textEdit && textPiece ? 'text' : fxOpen && selPieces.length ? 'fx' : null
+  const shapePiece = shapeEdit ? doc.pieces.find((p) => p.id === shapeEdit.id) : undefined
+  const panel = textEdit && textPiece ? 'text' : shapeEdit && shapePiece ? 'shape' : fxOpen && selPieces.length ? 'fx' : null
   const anyStretched = selPieces.some((p) => p.stretch && p.stretch !== 1)
   const allFree = selPieces.length > 0 && selPieces.every((p) => p.freeAspect)
+  const allKnock = selPieces.length > 0 && selPieces.every((p) => p.knockout)
 
   return (
     <div className={'viewer canvas-studio' + (panel ? ' panel-open' : '')} role="dialog" aria-modal="true">
@@ -1437,7 +1675,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
               className={'piece' + (selSet.has(p.id) ? ' sel' : '') + (isMissingSrc(p.src) ? ' missing' : '')}
               style={pieceStyle(p, unit)}
               onPointerDown={(e) => onPiecePointerDown(e, p)}
-              onDoubleClick={() => p.text && editText(p)}
+              onDoubleClick={() => (p.text ? editText(p) : p.shape ? editShape(p) : undefined)}
             >
               {isMissingSrc(p.src) ? (
                 <span className="piece-missing">This image is stored on the device it was added from</span>
@@ -1512,6 +1750,16 @@ export default function CanvasStudio({ id, onClose }: Props) {
             say={say}
           />
         )}
+        {panel === 'shape' && shapeEdit && (
+          <ShapePanel
+            props={shapeEdit.props}
+            isNew={shapeEdit.isNew}
+            onChange={changeShape}
+            onDone={() => setShapeEdit(null)}
+            onCancel={cancelShape}
+            onEffects={() => { setShapeEdit(null); setFxOpen(true) }}
+          />
+        )}
         {panel === 'fx' && (
           <FxPanel fx={selFx} count={selPieces.length} mixed={fxMixed} rendering={fxBusy} onChange={setSelFx} onDone={() => setFxOpen(false)} />
         )}
@@ -1519,6 +1767,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         <div className="chips" style={{ margin: 0 }}>
           <button className="btn small primary" onClick={() => setPicker(true)}>+ Add image</button>
           <button className="btn small" onClick={() => void addText()} disabled={!!busy}>+ Add text</button>
+          <button className="btn small" onClick={addShape}>+ Add shape</button>
           <button className="btn small" onClick={() => setBgPicker(true)} style={{ gap: 6 }}>
             <span
               className="bg-swatch"
@@ -1550,7 +1799,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
           </select>
           <button className="btn small" onClick={saveToEdits} disabled={!!busy || !doc.pieces.length}>Save to Edits</button>
         </div>
-        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it or hold space and drag anywhere to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · layers snap to each other and the canvas as you drag (hold ⌘ to turn that off) · shift+drag a corner stretches · double-click text to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
+        <p className="desktop-hint faint">Scroll to zoom the canvas, drag around it or hold space and drag anywhere to pan · drag empty canvas to select several · scroll to scale · alt+scroll rotates · layers snap to each other and the canvas as you drag (hold ⌘ to turn that off) · shift+drag a corner stretches · double-click text or a shape to edit it · arrows nudge · [ ] reorder · ⌫ removes</p>
         {selPieces.length > 0 && (
           <div className="chips" style={{ margin: '6px 0 0' }}>
             <span className="faint" style={{ fontSize: 11, alignSelf: 'center', flex: '0 0 auto' }}>
@@ -1584,13 +1833,16 @@ export default function CanvasStudio({ id, onClose }: Props) {
             {one?.text && !one.locked && (
               <button className="btn small" onClick={() => editText(one)}>Edit text</button>
             )}
+            {one?.shape && !one.locked && (
+              <button className="btn small" onClick={() => editShape(one)}>Edit shape</button>
+            )}
             <button className={'btn small' + (selPieces.some((p) => hasFx(p.fx)) ? ' active' : '')} onClick={() => setFxOpen(true)} title="Halftone, riso, CMYK, duotone and the other print effects, on every selected layer">
               {selPieces.length > 1 ? `Effects on ${selPieces.length} layers` : 'Effects'}
             </button>
             {one && !one.locked && (
               <button className="btn small" onClick={() => void openErase(one)} disabled={!!busy} title="Paint parts of this layer away, or paint erased parts back, with the other layers in view">Erase / restore</button>
             )}
-            {one && !one.locked && !one.text && (
+            {one && !one.locked && !one.text && !one.shape && (
               <>
                 <button className="btn small" onClick={() => void cutOut(one)} disabled={!!busy} title="Remove the background of this layer, free, on your device. Erase / restore can bring any of it back.">Cut out</button>
                 <button className="btn small" onClick={() => void cutOut(one, true)} disabled={!!busy} title="Higher-fidelity cutout for tricky edges. Uses studio credits, so try the standard one first.">Precise cutout</button>
@@ -1603,6 +1855,20 @@ export default function CanvasStudio({ id, onClose }: Props) {
             >
               {allFree ? 'Aspect unlocked' : 'Aspect locked'}
             </button>
+            <button
+              className={'btn small' + (allKnock ? ' active' : '')}
+              onClick={() => mutateSel(() => ({ knockout: !allKnock }))}
+              title="Clear the layers underneath out of this layer's outline, so its ink prints on clean paper instead of over theirs. Nothing is erased: switch it off and they are back."
+            >
+              {allKnock ? 'Knocking out layers below' : 'Knock out layers below'}
+            </button>
+            {allKnock && (
+              <label className="opacity-ctl" title="How far the layers below carry on under this layer's edge. A little overlap hides any sliver of paper where they meet.">
+                <span style={{ flex: '0 0 auto' }}>Overlap</span>
+                <input type="range" min={0} max={12} step={0.5} value={selPieces[0].knockTrap || 0} onChange={(e) => mutateSel(() => ({ knockTrap: Number(e.target.value) || undefined }))} />
+                <span>{selPieces[0].knockTrap || 0}</span>
+              </label>
+            )}
             {anyStretched && (
               <button className="btn small" onClick={() => mutateSel(() => ({ stretch: undefined }))} title="Undo any stretching and return to the original proportions">Reset proportions</button>
             )}
@@ -1791,7 +2057,8 @@ function CanvasMenu({ currentId, onClose, onOpen }: { currentId: string; onClose
         </p>
         <div className="list">
           {docs.map((d) => (
-            <button key={d.id} onClick={() => onOpen(d.id)}>
+            <button key={d.id} onClick={() => onOpen(d.id)} className="canvas-row">
+              {d.thumb ? <img src={d.thumb} alt="" /> : <i />}
               {d.id === currentId ? '● ' : ''}{d.name}
               <span>{d.pieces.length} {d.pieces.length === 1 ? 'piece' : 'pieces'} · {new Date(d.updatedAt).toLocaleDateString()}</span>
             </button>

@@ -718,3 +718,25 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line-2)
 .save-state { font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .save-state.bad { color: var(--danger); }
 @media (max-width: 520px) { .save-state { display: none; } }
+
+/* Canvas: shape picker */
+.shape-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.shape-cell { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 2px 5px; border: 1px solid var(--line-2); border-radius: 4px; background: transparent; color: var(--fg); cursor: pointer; font-size: 10px; min-width: 0; }
+.shape-cell span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.shape-cell:hover { background: var(--bg-2); }
+.shape-cell.active { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+
+/* Reopening canvases */
+.canvas-picker { width: min(560px, calc(100vw - 24px)); left: 50% !important; transform: translateX(-50%); top: 12vh !important; bottom: auto; }
+.canvas-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; max-height: 56vh; overflow-y: auto; }
+.canvas-card { display: flex; flex-direction: column; gap: 2px; text-align: left; border: 1px solid var(--line-2); border-radius: 4px; background: transparent; padding: 6px; cursor: pointer; font-size: 12px; min-width: 0; color: var(--fg); }
+.canvas-card:hover { background: var(--bg-2); }
+.canvas-card b, .canvas-card .faint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.canvas-card .faint { font-size: 11px; }
+.canvas-card-im { display: block; aspect-ratio: 1; background: var(--card); border-radius: 3px; overflow: hidden; margin-bottom: 4px; }
+.canvas-card-im img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.pop .list button.canvas-row { display: flex; align-items: center; gap: 8px; }
+.pop .list button.canvas-row img, .pop .list button.canvas-row i { width: 30px; height: 30px; flex: 0 0 auto; object-fit: contain; background: var(--card); border-radius: 2px; }
+.pop .list button.canvas-row span { margin-left: auto; float: none; }
+.canvas-link { display: flex; flex-direction: column; gap: 4px; margin: 10px 0 2px; padding: 8px; border: 1px solid var(--line-2); border-radius: 4px; }
+.canvas-link .faint { font-size: 12px; }
