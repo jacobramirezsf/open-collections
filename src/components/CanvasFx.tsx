@@ -1,6 +1,7 @@
 // Print effects for canvas layers: the same effects as the image editor (halftone, riso, CMYK,
 // duotone and the rest), applied in place to every selected layer. Each layer keeps its plain
 // source and the recipe, so effects can be changed or removed later.
+import ColorInput from './ColorInput'
 import { EFFECTS, INK_PRESETS, PALETTE_EFFECTS, effectDef, type EffectKind, type TextureParams } from '../lib/textures'
 import type { HalftoneParams } from '../lib/halftone'
 import type { PieceFx } from '../lib/piecefx'
@@ -99,7 +100,7 @@ export default function FxPanel({ fx, count, mixed, rendering, onChange, onDone 
             </div>
             <div>
               <span className="label">Halftone ink</span>
-              <input type="color" value={ht.ink} onChange={(e) => setHt({ ink: e.target.value })} />
+              <ColorInput value={ht.ink} onChange={(e) => setHt({ ink: e.target.value })} />
             </div>
             <label className="check"><input type="checkbox" checked={ht.invert} onChange={(e) => setHt({ invert: e.target.checked })} /> Invert</label>
           </div>
@@ -111,7 +112,7 @@ export default function FxPanel({ fx, count, mixed, rendering, onChange, onDone 
           {inks.map((slot, i) => (
             <div key={slot}>
               <span className="label">{i === 0 && inks.length === 1 ? 'Ink' : `Ink ${slot === 'ink' ? 1 : slot.slice(3)}`}</span>
-              <input type="color" value={tex[slot]} onChange={(e) => setTex({ [slot]: e.target.value })} />
+              <ColorInput value={tex[slot]} onChange={(e) => setTex({ [slot]: e.target.value })} />
             </div>
           ))}
           <div>
@@ -121,7 +122,7 @@ export default function FxPanel({ fx, count, mixed, rendering, onChange, onDone 
                 <button type="button" className={paper === 'transparent' ? 'active' : ''} onClick={() => setPaper('transparent')} title="No paper: the ink sits straight on the canvas background">clear</button>
                 <button type="button" className={paper !== 'transparent' ? 'active' : ''} onClick={() => paper === 'transparent' && setPaper('#f3f1e8')}>colour</button>
               </div>
-              {paper !== 'transparent' && <input type="color" aria-label="Paper colour" value={paper} onChange={(e) => setPaper(e.target.value)} />}
+              {paper !== 'transparent' && <ColorInput aria-label="Paper colour" value={paper} onChange={(e) => setPaper(e.target.value)} />}
             </div>
           </div>
         </div>

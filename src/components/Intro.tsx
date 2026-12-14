@@ -97,7 +97,7 @@ const TOOL_INTROS: Record<ToolIntroKind, { title: string; lead: string; points: 
       ['Arrange them.', 'Drag a piece to move it. Pinch, or drag a corner, to resize; use the round handle to rotate. Unlock a piece’s aspect to stretch it. Pieces snap to each other and to the canvas as you drag, and the Align buttons centre a piece or line several up. The strip of thumbnails sets which piece sits in front.'],
       ['Adjust a piece.', 'Select one to change how it blends with what is underneath, its opacity, flip or duplicate it, lock it in place, cut out its background, or erase parts of it with the other layers in view. Nothing erased or cut out is lost: Erase / restore paints it back.'],
       ['Add print effects.', 'Effects puts halftone, riso, CMYK, duotone and the rest on a piece without leaving the canvas. Select several pieces, or all of them, to give them the same effect. Where pieces overlap, “Knock out layers below” clears what is under a piece so its ink prints on clean paper.'],
-      ['Set the page.', 'Choose the shape of the canvas and a background: a colour, a paper or fabric, or a garment to see the design on.'],
+      ['Set the page.', 'Choose a shape for the canvas, an Instagram or print size, or type an exact size in inches, centimetres or pixels. Then a background: a colour, a paper or fabric, or a garment to see the design on.'],
       ['Keep it.', 'Download the finished image at the size you pick, or Save to Edits. Canvases save as you go; the ☰ menu starts a new one or switches between them.'],
     ],
     foot: 'To use an image from the collections here, favorite it or save it to a board first, or edit it and press Save to Edits. It then shows up under “+ Add image”.',

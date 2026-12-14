@@ -1,4 +1,5 @@
 // Shape panel for the canvas: pick a shape and restyle it while it changes on the artboard.
+import ColorInput from './ColorInput'
 import { SHAPES, SHAPE_DEFAULTS, isLinear, type ShapeKind, type ShapeProps } from '../lib/shapepiece'
 
 interface Props {
@@ -57,7 +58,7 @@ export default function ShapePanel({ props: raw, isNew, onChange, onDone, onCanc
           <div className="side-row">
             <div>
               <span className="label">Colour</span>
-              <input type="color" value={p.stroke} onChange={(e) => set({ stroke: e.target.value })} />
+              <ColorInput value={p.stroke} onChange={(e) => set({ stroke: e.target.value })} />
             </div>
           </div>
           <label className="side-ctl">
@@ -69,11 +70,11 @@ export default function ShapePanel({ props: raw, isNew, onChange, onDone, onCanc
         <>
           <div className="side-row">
             <label className="check"><input type="checkbox" checked={p.filled} onChange={(e) => set({ filled: e.target.checked, strokeW: !e.target.checked && p.strokeW <= 0 ? 0.04 : p.strokeW })} /> Fill</label>
-            {p.filled && <input type="color" aria-label="Fill colour" value={p.fill} onChange={(e) => set({ fill: e.target.value })} />}
+            {p.filled && <ColorInput aria-label="Fill colour" value={p.fill} onChange={(e) => set({ fill: e.target.value })} />}
           </div>
           <div className="side-row">
             <label className="check"><input type="checkbox" checked={p.strokeW > 0} onChange={(e) => set({ strokeW: e.target.checked ? 0.04 : 0, filled: e.target.checked ? p.filled : true })} /> Outline</label>
-            {p.strokeW > 0 && <input type="color" aria-label="Outline colour" value={p.stroke} onChange={(e) => set({ stroke: e.target.value })} />}
+            {p.strokeW > 0 && <ColorInput aria-label="Outline colour" value={p.stroke} onChange={(e) => set({ stroke: e.target.value })} />}
           </div>
           {p.strokeW > 0 && (
             <label className="side-ctl">

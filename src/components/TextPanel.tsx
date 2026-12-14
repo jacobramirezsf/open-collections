@@ -1,7 +1,7 @@
 // Type panel for the canvas: set and restyle a piece of lettering while watching it change on the
 // artboard. Everything here edits one TextProps object; the canvas re-renders the piece from it.
+import ColorInput from './ColorInput'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { EFFECTS } from '../lib/textures'
 import { FONT_GROUPS, TEXT_DEFAULTS, TEXT_SHAPES, addCustomFont, allFonts, loadAllFontSheets, loadCustomFonts, type TextProps } from '../lib/textpiece'
 
 interface Props {
@@ -12,12 +12,14 @@ interface Props {
   onSize: (n: number) => void
   onDone: () => void
   onCancel: () => void
+  effects: string // the print effects on this text, named, or '' for none
+  onEffects: () => void // go on to the effects panel for this text
   say: (m: string) => void
 }
 
 const weightName = (w: number) => (w === 400 ? 'Regular' : w === 700 ? 'Bold' : w === 900 ? 'Black' : String(w))
 
-export default function TextPanel({ props: raw, size, isNew, onChange, onSize, onDone, onCancel, say }: Props) {
+export default function TextPanel({ props: raw, size, isNew, onChange, onSize, onDone, onCancel, effects, onEffects, say }: Props) {
   const p = { ...TEXT_DEFAULTS, ...raw }
   const set = (patch: Partial<TextProps>) => onChange({ ...p, ...patch })
   const [fontList, setFontList] = useState(false)
@@ -144,7 +146,7 @@ export default function TextPanel({ props: raw, size, isNew, onChange, onSize, o
       <div className="side-row">
         <div>
           <span className="label">Colour</span>
-          <input type="color" value={p.color} onChange={(e) => set({ color: e.target.value })} />
+          <ColorInput value={p.color} onChange={(e) => set({ color: e.target.value })} />
         </div>
         {straight && (
           <div>
@@ -201,7 +203,7 @@ export default function TextPanel({ props: raw, size, isNew, onChange, onSize, o
             <div className="side-row">
               <div>
                 <span className="label">Outline colour</span>
-                <input type="color" value={p.strokeColor} onChange={(e) => set({ strokeColor: e.target.value })} />
+                <ColorInput value={p.strokeColor} onChange={(e) => set({ strokeColor: e.target.value })} />
               </div>
               <label className="check"><input type="checkbox" checked={p.fill === false} onChange={(e) => set({ fill: !e.target.checked })} /> Outline only</label>
             </div>
@@ -220,7 +222,7 @@ export default function TextPanel({ props: raw, size, isNew, onChange, onSize, o
             <div className="side-row">
               <div>
                 <span className="label">Shadow colour</span>
-                <input type="color" value={p.shadowColor} onChange={(e) => set({ shadowColor: e.target.value })} />
+                <ColorInput value={p.shadowColor} onChange={(e) => set({ shadowColor: e.target.value })} />
               </div>
             </div>
             <label className="side-ctl">
@@ -246,7 +248,7 @@ export default function TextPanel({ props: raw, size, isNew, onChange, onSize, o
             <div className="side-row">
               <div>
                 <span className="label">Label colour</span>
-                <input type="color" value={p.boxColor} onChange={(e) => set({ boxColor: e.target.value })} />
+                <ColorInput value={p.boxColor} onChange={(e) => set({ boxColor: e.target.value })} />
               </div>
             </div>
             <label className="side-ctl">
@@ -261,14 +263,11 @@ export default function TextPanel({ props: raw, size, isNew, onChange, onSize, o
         )}
       </div>
 
-      <div>
-        <span className="label">Print effect</span>
-        <select className="input" value={p.effect || 'none'} onChange={(e) => set({ effect: e.target.value as TextProps['effect'] })}>
-          <option value="none">None</option>
-          {EFFECTS.map((e2) => (
-            <option key={e2.key} value={e2.key}>{e2.label}</option>
-          ))}
-        </select>
+      <div className="side-group">
+        <span className="label" style={{ margin: 0 }}>Print effects{effects ? ` · ${effects}` : ''}</span>
+        <button className="btn small" onClick={onEffects} title="Halftone, riso, CMYK and the other print effects, with all their settings">
+          {effects ? 'Change print effects…' : 'Add print effects…'}
+        </button>
       </div>
     </div>
   )

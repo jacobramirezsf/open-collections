@@ -42,10 +42,11 @@ interface Props {
   onPick: (value: string) => void
   onColor: (hex: string) => void
   onRotate: (deg: number) => void
+  onEyedrop?: () => void // pick the background colour from the canvas
   onClose: () => void
 }
 
-export default function BackgroundPicker({ value, color, rotate, onPick, onColor, onRotate, onClose }: Props) {
+export default function BackgroundPicker({ value, color, rotate, onPick, onColor, onRotate, onEyedrop, onClose }: Props) {
   const [openGarment, setOpenGarment] = useState<string | null>(null)
   const pick = (v: string) => {
     onPick(v)
@@ -110,6 +111,16 @@ export default function BackgroundPicker({ value, color, rotate, onPick, onColor
               </span>
               <span className="bg-name">Choose colour</span>
             </label>
+            {onEyedrop && (
+              <button className="bg-tile" onClick={onEyedrop} title="Use a colour picked from the canvas as the background">
+                <span className="bg-thumb bg-thumb-drop">
+                  <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+                    <path d="M20.7 5.6 18.4 3.3a1 1 0 0 0-1.4 0l-3.1 3.1-1.2-1.2a1 1 0 0 0-1.4 0l-.7.7a1 1 0 0 0 0 1.4l.5.5-7.3 7.3a2 2 0 0 0-.6 1.2L3 19.6a1 1 0 0 0 1.4 1.4l3.3-.2a2 2 0 0 0 1.2-.6l7.3-7.3.5.5a1 1 0 0 0 1.4 0l.7-.7a1 1 0 0 0 0-1.4l-1.2-1.2 3.1-3.1a1 1 0 0 0 0-1.4ZM8 18.4l-2.6.2.2-2.6 7.2-7.2 2.4 2.4L8 18.4Z" fill="currentColor" />
+                  </svg>
+                </span>
+                <span className="bg-name">Pick from canvas</span>
+              </button>
+            )}
             <button className={'bg-tile' + (value === 'transparent' ? ' sel' : '')} onClick={() => pick('transparent')}>
               <span className="bg-thumb bg-thumb-checker" />
               <span className="bg-name">Transparent</span>

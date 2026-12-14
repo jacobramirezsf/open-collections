@@ -3,17 +3,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { boardStore, type Board } from '../lib/boards'
 import { IDB_PREFIX, putBlob } from '../lib/blobstore'
-import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, type CanvasSaveState, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
+import { BLEND_MODES, canvasStore, isMissingSrc, pieceSize, type CanvasSaveState, type CanvasSize, rememberCanvas, type BlendMode, type CanvasDoc, type CanvasPiece } from '../lib/canvas'
 import { FONT_PX, TEXT_DEFAULTS, loadCustomFonts, renderTextPiece, type TextProps } from '../lib/textpiece'
-import { FX_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '../lib/piecefx'
+import { FX_DEFAULTS, FX_HT_DEFAULTS, applyFx, fxKey, fxRefWidth, hasFx, type PieceFx } from '../lib/piecefx'
+import { TEXTURE_DEFAULTS, effectDef } from '../lib/textures'
 import MaskTool, { maskWorkSize, type MaskContext } from './MaskTool'
 import FxPanel from './CanvasFx'
 import TextPanel from './TextPanel'
 import ShapePanel from './ShapePanel'
+import { EyedropContext } from './ColorInput'
 import { SHAPE_DEFAULTS, isLinear, renderShape, type ShapeProps } from '../lib/shapepiece'
 import BackgroundPicker, { backgroundImageUrl, backgroundLabel, isContainedBackground, isSheetValue } from './BackgroundPicker'
 import { isLocalUrl, proxyImageUrl, uploadEdit } from '../lib/api'
 import { saveImage } from '../lib/save'
+import { withDpi } from '../lib/pngdpi'
 import { onAuthChange } from '../lib/account'
 import { useBodyLock } from './Panels'
 import { ToolIntro, markToolIntroSeen, toolIntroSeen } from './Intro'
@@ -159,6 +162,14 @@ function maskCss(mask: string | undefined, fit: '100% 100%' | 'contain'): React.
   return { maskImage: url, WebkitMaskImage: url, maskSize: fit, WebkitMaskSize: fit, maskRepeat: 'no-repeat', WebkitMaskRepeat: 'no-repeat', maskPosition: 'center', WebkitMaskPosition: 'center' }
 }
 
+// How large a background image is drawn. A full-bleed paper always covers the canvas. A cut-out
+// sheet or a garment is shown whole inside it, unless it has been set to fill: then it is enlarged
+// to cover the canvas, a little past the edge so its torn border falls outside.
+function bgScale(bg: string, fit: 'fit' | 'fill' | undefined, W: number, H: number, ew: number, eh: number, grow: number): number {
+  if (!isContainedBackground(bg)) return Math.max(W / ew, H / eh)
+  return fit === 'fill' ? Math.max(W / ew, H / eh) * 1.12 : Math.min(W / ew, H / eh) * grow
+}
+
 const FX_PREVIEW = 1200 // longest edge the on-screen effect preview is rendered at
 const newId = () => Math.random().toString(36).slice(2, 9)
 type Box = { x0: number; x1: number; y0: number; y1: number }
@@ -171,14 +182,50 @@ interface Props {
   onClose: () => void
 }
 
-const ASPECTS: { label: string; value: number }[] = [
-  { label: '4:5', value: 4 / 5 },
-  { label: '1:1', value: 1 },
-  { label: '3:4', value: 3 / 4 },
-  { label: '4:3', value: 4 / 3 },
-  { label: '16:9', value: 16 / 9 },
-  { label: '9:16', value: 9 / 16 },
+// What the canvas can be set to. A plain shape has no size of its own; the others are exact,
+// in pixels for a screen or in inches or centimetres for print.
+interface SizePreset { key: string; label: string; aspect?: number; size?: CanvasSize }
+const px = (label: string, w: number, h: number): SizePreset => ({ key: `px:${w}x${h}`, label: `${label} · ${w} × ${h} px`, size: { w, h, unit: 'px' } })
+const print = (label: string, w: number, h: number, unit: 'in' | 'cm'): SizePreset => ({ key: `${unit}:${w}x${h}`, label: `${label} · ${w} × ${h} ${unit}`, size: { w, h, unit } })
+const SIZE_GROUPS: { label: string; items: SizePreset[] }[] = [
+  {
+    label: 'Shape',
+    items: [['4:5', 4 / 5], ['1:1', 1], ['3:4', 3 / 4], ['4:3', 4 / 3], ['16:9', 16 / 9], ['9:16', 9 / 16]].map(([label, aspect]) => ({ key: `a:${label}`, label: label as string, aspect: aspect as number })),
+  },
+  {
+    label: 'Instagram',
+    items: [px('Post, portrait 4:5', 1080, 1350), px('Post, tall 3:4 (fills the grid)', 1080, 1440), px('Post, square', 1080, 1080), px('Post, landscape', 1080, 566), px('Story or reel', 1080, 1920)],
+  },
+  {
+    label: 'Paper',
+    // the everyday sheets only; anything else, larger included, is typed in under Custom size
+    items: [print('Photo', 4, 6, 'in'), print('Card', 5, 7, 'in'), print('Letter', 8.5, 11, 'in'), print('Tabloid', 11, 17, 'in'), print('A5', 14.8, 21, 'cm'), print('A4', 21, 29.7, 'cm'), print('A3', 29.7, 42, 'cm')],
+  },
 ]
+const SIZE_PRESETS = SIZE_GROUPS.flatMap((g) => g.items)
+const sameSize = (a?: CanvasSize, b?: CanvasSize) => !!a && !!b && a.unit === b.unit && Math.abs(a.w - b.w) < 0.001 && Math.abs(a.h - b.h) < 0.001
+const SIZE_LIMIT = { in: 72, cm: 180, px: 12000 } as const
+const EXPORT_MAX_EDGE = 12000
+const EXPORT_MAX_PIXELS = 90e6
+
+// The sizes a canvas can be downloaded at. `scale` is against the 2000px-wide base render.
+interface ExportChoice { label: string; title: string; scale: number; dpi?: number }
+function exportChoices(aspect: number, size?: CanvasSize): { choices: ExportChoice[]; preferred: number } {
+  const fits = (w: number) => w >= 200 && Math.max(w, w / aspect) <= EXPORT_MAX_EDGE && (w * w) / aspect <= EXPORT_MAX_PIXELS
+  const dims = (w: number) => `${Math.round(w)} × ${Math.round(w / aspect)} px`
+  if (!size) {
+    return { choices: [1, 2, 3].map((k) => ({ label: `${2000 * k} px`, title: dims(2000 * k), scale: k })), preferred: 1 }
+  }
+  if (size.unit === 'px') {
+    const choices = [1, 2, 3, 4].filter((k) => k === 1 || fits(size.w * k)).map((k) => ({ label: k === 1 ? `${dims(size.w)} (exact)` : `${dims(size.w * k)} (${k}×)`, title: dims(size.w * k), scale: (size.w * k) / 2000 }))
+    return { choices, preferred: 0 }
+  }
+  const inches = size.unit === 'cm' ? size.w / 2.54 : size.w
+  let dpis = [150, 300, 600].filter((d) => fits(inches * d))
+  if (!dpis.length) dpis = [Math.max(20, Math.floor(Math.min(EXPORT_MAX_EDGE / Math.max(inches, inches / aspect), Math.sqrt((EXPORT_MAX_PIXELS * aspect) / (inches * inches)))))] // very large: the most that can be drawn
+  const choices = dpis.map((d) => ({ label: `${d} dpi · ${dims(inches * d)}`, title: `${size.w} × ${size.h} ${size.unit} at ${d} dots per inch`, scale: (inches * d) / 2000, dpi: d }))
+  return { choices, preferred: Math.max(0, dpis.includes(300) ? dpis.indexOf(300) : dpis.length - 1) }
+}
 
 // canvases saved before the picker used a `paper:` prefix
 const bgValue = (raw: string) => (raw.startsWith('paper:') ? 'img:' + raw.slice(6) : raw)
@@ -202,7 +249,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const [doc, setDoc] = useState<CanvasDoc | null>(canvasStore.get(id) ?? null)
   const [selected, setSelected] = useState<string[]>([])
   const [marquee, setMarquee] = useState<null | { x0: number; y0: number; x1: number; y1: number }>(null)
-  const [exportScale, setExportScale] = useState(2)
+  const [exportPick, setExportPick] = useState<number | null>(null) // null: the size's usual choice
+  const [customSize, setCustomSize] = useState(false) // the width × height fields are open
+  const exportSet = exportChoices(doc?.aspect ?? 1, doc?.size)
+  const exportChoice = exportSet.choices[Math.min(exportPick ?? exportSet.preferred, exportSet.choices.length - 1)]
+  const exportScale = exportChoice.scale
   // lettering being set: `before` is the layer list to go back to if it is cancelled
   const [textEdit, setTextEdit] = useState<null | { id: string; props: TextProps; isNew: boolean; before: string }>(null)
   const [shapeEdit, setShapeEdit] = useState<null | { id: string; props: ShapeProps; isNew: boolean; before: string }>(null)
@@ -290,7 +341,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
 
   const snapshot = useCallback(() => {
     if (!doc) return
-    history.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect }))
+    history.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect, size: doc.size ?? null, bgFit: doc.bgFit ?? null, bgRotate: doc.bgRotate ?? 0 }))
     if (history.current.length > 40) history.current.shift()
     future.current = []
   }, [doc])
@@ -298,20 +349,21 @@ export default function CanvasStudio({ id, onClose }: Props) {
   const restore = useCallback(
     (json: string) => {
       const s = JSON.parse(json)
-      canvasStore.update(id, { pieces: s.pieces, background: s.background, aspect: s.aspect })
+      // (snapshots from before sizes were remembered leave the size as it is)
+      canvasStore.update(id, { pieces: s.pieces, background: s.background, aspect: s.aspect, ...('size' in s ? { size: s.size ?? undefined, bgFit: s.bgFit ?? undefined, bgRotate: s.bgRotate ?? 0 } : {}) })
     },
     [id],
   )
 
   const undo = useCallback(() => {
     if (!doc || !history.current.length) return
-    future.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect }))
+    future.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect, size: doc.size ?? null, bgFit: doc.bgFit ?? null, bgRotate: doc.bgRotate ?? 0 }))
     restore(history.current.pop()!)
   }, [doc, restore])
 
   const redo = useCallback(() => {
     if (!doc || !future.current.length) return
-    history.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect }))
+    history.current.push(JSON.stringify({ pieces: doc.pieces, background: doc.background, aspect: doc.aspect, size: doc.size ?? null, bgFit: doc.bgFit ?? null, bgRotate: doc.bgRotate ?? 0 }))
     restore(future.current.pop()!)
   }, [doc, restore])
 
@@ -960,12 +1012,57 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
   }, [doc, id, canvasH, snapshot, say])
 
-  const editText = (p: CanvasPiece) => {
+  // Text used to carry one print effect of its own, picked from a list and drawn into the
+  // lettering at fixed settings. Such a piece is moved onto the layer effects, which have every
+  // setting, the first time it is edited: the lettering is set plain again and the same effect is
+  // put on the layer at a size that matches how it looked.
+  const liftTextEffects = async (ids: string[]) => {
+    const start = canvasStore.get(id)
+    const old = (start?.pieces || []).filter((p) => ids.includes(p.id) && p.text?.effect && p.text.effect !== 'none')
+    if (!old.length) return
+    const made = new Map<string, Partial<CanvasPiece>>()
+    for (const p of old) {
+      try {
+        const effect = p.text!.effect as Exclude<TextProps['effect'], 'none' | undefined>
+        const text = { ...p.text!, effect: 'none' as const }
+        const c = await renderTextPiece(text)
+        const scale = (p.scale * c.width) / p.w
+        // the old effect was sized against the lettering's own pixels; layer effects are sized
+        // against the canvas, so the sizes are carried across at the piece's current scale
+        const k = (900 * scale) / c.width
+        const lifted: PieceFx =
+          effect === 'halftone'
+            ? { stack: ['halftone'], tex: { ...FX_DEFAULTS.tex }, ht: { ...FX_HT_DEFAULTS, cell: Math.max(1.5, Math.min(28, Math.round(10 * k * 2) / 2)), ink: text.color } }
+            : { stack: [effect], tex: { ...TEXTURE_DEFAULTS, paper: 'transparent', ink: text.color, size: Math.max(1, Math.round(TEXTURE_DEFAULTS.size * k * 10) / 10) }, ht: { ...FX_HT_DEFAULTS } }
+        const fx: PieceFx = hasFx(p.fx) ? { ...p.fx, stack: [...lifted.stack, ...p.fx.stack.filter((x) => !lifted.stack.includes(x))] } : lifted
+        made.set(p.id, { src: c.toDataURL('image/png'), w: c.width, h: c.height, scale, text, fx })
+      } catch {
+        /* left as it was */
+      }
+    }
+    const cur = canvasStore.get(id)
+    if (cur && made.size) canvasStore.update(id, { pieces: cur.pieces.map((p) => (made.has(p.id) ? { ...p, ...made.get(p.id) } : p)) })
+  }
+
+  const editText = async (p: CanvasPiece) => {
     if (!doc || !p.text || p.locked) return
     snapshot()
+    const before = JSON.stringify(doc.pieces)
     setSelected([p.id])
     setFxOpen(false)
-    setTextEdit({ id: p.id, props: { ...TEXT_DEFAULTS, ...p.text }, isNew: false, before: JSON.stringify(doc.pieces) })
+    await liftTextEffects([p.id])
+    const now = canvasStore.get(id)?.pieces.find((x) => x.id === p.id)
+    if (!now?.text) return
+    setTextEdit({ id: p.id, props: { ...TEXT_DEFAULTS, ...now.text }, isNew: false, before })
+  }
+
+  // open the effects panel for the selection (old text effects first become layer effects)
+  const openFx = async () => {
+    if (selPieces.some((p) => p.text?.effect && p.text.effect !== 'none')) {
+      snapshot()
+      await liftTextEffects(selPieces.map((p) => p.id))
+    }
+    setFxOpen(true)
   }
 
   const changeText = (props: TextProps) => {
@@ -1355,7 +1452,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
       const eh = turned ? nw : nh
       // a cut-out sheet or garment keeps its silhouette (contain); a full-bleed paper covers
       const grow = bg.startsWith('garment:') ? 1.16 : 1
-      const k = isContainedBackground(bg) ? Math.min(W / ew, H / eh) * grow : Math.max(W / ew, H / eh)
+      const k = bgScale(bg, doc.bgFit, W, H, ew, eh, grow)
       ctx.save()
       ctx.translate(W / 2, H / 2)
       ctx.rotate((deg * Math.PI) / 180)
@@ -1430,13 +1527,69 @@ export default function CanvasStudio({ id, onClose }: Props) {
     return () => window.clearTimeout(timer)
   }, [doc, id, renderCanvas])
 
+  // ---- eyedropper ----
+  // Picks a colour for whichever colour control asked. Where the browser has its own eyedropper
+  // (Chrome, Edge) that is used, and it can sample anywhere on screen. Elsewhere the canvas is
+  // drawn once and the next click on it reads the colour from that drawing.
+  const [dropper, setDropper] = useState<null | { shot: HTMLCanvasElement; done: (hex: string | null) => void }>(null)
+  const [dropHover, setDropHover] = useState<null | { hex: string | null; x: number; y: number }>(null)
+  const pickColor = useCallback(async (): Promise<string | null> => {
+    const Native = (window as unknown as { EyeDropper?: new () => { open: () => Promise<{ sRGBHex: string }> } }).EyeDropper
+    if (Native) {
+      try {
+        const hex = (await new Native().open()).sRGBHex
+        return /^#[0-9a-f]{6}$/i.test(hex) ? hex.toLowerCase() : null
+      } catch {
+        return null // dismissed with Escape
+      }
+    }
+    try {
+      const shot = await renderCanvas(Math.max(0.25, Math.min(1, boardW / 2000)), true)
+      return await new Promise<string | null>((done) => setDropper({ shot, done }))
+    } catch {
+      say('Could not read the canvas colours')
+      return null
+    }
+  }, [renderCanvas, boardW, say])
+  // the colour of the canvas under a point on screen, from the drawing made when the dropper opened
+  const dropAt = (cx: number, cy: number): string | null => {
+    const r = boardRef.current?.getBoundingClientRect()
+    if (!dropper || !r) return null
+    const x = Math.floor(((cx - r.left) / r.width) * dropper.shot.width)
+    const y = Math.floor(((cy - r.top) / r.height) * dropper.shot.height)
+    if (x < 0 || y < 0 || x >= dropper.shot.width || y >= dropper.shot.height) return null
+    const d = dropper.shot.getContext('2d', { willReadFrequently: true })!.getImageData(x, y, 1, 1).data
+    if (d[3] < 8) return null // nothing there: a transparent canvas
+    // a see-through pixel is read as it looks over white
+    const over = (v: number) => Math.round(v * (d[3] / 255) + 255 * (1 - d[3] / 255))
+    return '#' + [d[0], d[1], d[2]].map((v) => over(v).toString(16).padStart(2, '0')).join('')
+  }
+  const endDrop = (hex: string | null) => {
+    dropper?.done(hex)
+    setDropper(null)
+    setDropHover(null)
+  }
+  useEffect(() => {
+    if (!dropper) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopImmediatePropagation()
+      endDrop(null)
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dropper])
+
   const exportImage = useCallback(() => {
     setBusy('Rendering…')
     setTimeout(async () => {
       try {
         const c = await renderCanvas()
-        const blob: Blob | null = await new Promise((r) => c.toBlob(r, 'image/png'))
+        let blob: Blob | null = await new Promise((r) => c.toBlob(r, 'image/png'))
         if (!blob) throw new Error('render failed')
+        // a canvas with a physical size carries its resolution, so it prints at that size
+        if (exportChoice.dpi) blob = await withDpi(blob, exportChoice.dpi)
         await saveImage(blob, `${(doc?.name || 'canvas').replace(/[^a-zA-Z0-9._-]+/g, '-')}.png`)
       } catch (e) {
         say('Export failed: ' + (e as Error).message)
@@ -1444,7 +1597,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         setBusy(null)
       }
     }, 30)
-  }, [renderCanvas, doc, say])
+  }, [renderCanvas, doc, say, exportChoice.dpi])
 
   const saveToEdits = useCallback(() => {
     setBusy('Saving…')
@@ -1556,7 +1709,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
     const eh = turned ? bgNatural.w : bgNatural.h
     // garments read better filling more of the board than a strict contain
     const grow = bgVal.startsWith('garment:') ? 1.16 : 1
-    const k = isContainedBackground(bgVal) ? Math.min(bw / ew, bh / eh) * grow : Math.max(bw / ew, bh / eh)
+    const k = bgScale(bgVal, doc.bgFit, bw, bh, ew, eh, grow)
     return {
       position: 'absolute',
       left: '50%',
@@ -1621,7 +1774,24 @@ export default function CanvasStudio({ id, onClose }: Props) {
     }
   }
 
-  const selFx = selPieces.find((p) => hasFx(p.fx))?.fx ?? FX_DEFAULTS
+  // With no effects yet, the panel starts from the layer's own colour when it has one (lettering
+  // or a shape), so a halftone of orange text comes out orange rather than black.
+  const ownInk = one?.text ? one.text.color : one?.shape ? (isLinear(one.shape.kind) || !one.shape.filled ? one.shape.stroke : one.shape.fill) : null
+  const fxStart: PieceFx = ownInk ? { ...FX_DEFAULTS, tex: { ...FX_DEFAULTS.tex, ink: ownInk }, ht: { ...FX_DEFAULTS.ht, ink: ownInk } } : FX_DEFAULTS
+  const sizeKey = doc.size
+    ? SIZE_PRESETS.find((x) => sameSize(x.size, doc.size))?.key ?? 'custom'
+    : SIZE_PRESETS.find((x) => x.aspect && Math.abs(x.aspect - doc.aspect) < 0.0005)?.key ?? 'custom'
+  // an exact size also sets the canvas's shape; what is on it stays where it is
+  const setSize = (size: CanvasSize) => {
+    const max = SIZE_LIMIT[size.unit]
+    const w = Math.min(max, size.w)
+    const h = Math.min(max, size.h)
+    if (!(w > 0) || !(h > 0) || w / h > 20 || h / w > 20) return
+    snapshot()
+    setExportPick(null)
+    canvasStore.update(id, { size: { w, h, unit: size.unit }, aspect: w / h })
+  }
+  const selFx = selPieces.find((p) => hasFx(p.fx))?.fx ?? fxStart
   const fxMixed = selPieces.length > 1 && new Set(selPieces.map((p) => JSON.stringify(hasFx(p.fx) ? p.fx : null))).size > 1
   const textPiece = textEdit ? doc.pieces.find((p) => p.id === textEdit.id) : undefined
   const shapePiece = shapeEdit ? doc.pieces.find((p) => p.id === shapeEdit.id) : undefined
@@ -1654,6 +1824,26 @@ export default function CanvasStudio({ id, onClose }: Props) {
         onPointerCancel={endGesture}
       >
         {busy && <div className="busy-pill" style={{ position: 'absolute', zIndex: 5 }}>{busy}</div>}
+        {dropper && (
+          <div
+            className="dropper-veil"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerMove={(e) => setDropHover({ hex: dropAt(e.clientX, e.clientY), x: e.clientX, y: e.clientY })}
+            onPointerLeave={() => setDropHover(null)}
+            onClick={(e) => {
+              const hex = dropAt(e.clientX, e.clientY)
+              if (hex) endDrop(hex)
+            }}
+          >
+            <span className="dropper-hint">Click a colour on the canvas · Esc to cancel</span>
+            {dropHover && (
+              <span className="dropper-chip" style={{ left: dropHover.x + 16, top: dropHover.y + 16 }}>
+                <i style={{ background: dropHover.hex || 'transparent' }} />
+                {dropHover.hex || 'off the canvas'}
+              </span>
+            )}
+          </div>
+        )}
         <div className="artboard" ref={boardRef} style={{ width: boardW, height: boardH, transform: `translate(${view.x}px, ${view.y}px)`, ...bgStyle }}>
           {bgUrl && bgImgStyle() && <img className="artboard-bg" src={bgUrl} alt="" draggable={false} style={bgImgStyle()!} />}
           {snap.v !== null && <div className="guide gv" style={{ left: snap.v * unit }} />}
@@ -1675,7 +1865,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
               className={'piece' + (selSet.has(p.id) ? ' sel' : '') + (isMissingSrc(p.src) ? ' missing' : '')}
               style={pieceStyle(p, unit)}
               onPointerDown={(e) => onPiecePointerDown(e, p)}
-              onDoubleClick={() => (p.text ? editText(p) : p.shape ? editShape(p) : undefined)}
+              onDoubleClick={() => (p.text ? void editText(p) : p.shape ? editShape(p) : undefined)}
             >
               {isMissingSrc(p.src) ? (
                 <span className="piece-missing">This image is stored on the device it was added from</span>
@@ -1734,6 +1924,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         )}
       </div>
       {help && <ToolIntro kind="canvas" onClose={() => { markToolIntroSeen('canvas'); setHelp(false) }} />}
+      <EyedropContext.Provider value={pickColor}>
       <div className="canvas-dock">
         {panel === 'text' && textEdit && textPiece && (
           <TextPanel
@@ -1747,6 +1938,8 @@ export default function CanvasStudio({ id, onClose }: Props) {
             }}
             onDone={finishText}
             onCancel={cancelText}
+            effects={hasFx(textPiece.fx) ? textPiece.fx.stack.map((k) => (k === 'halftone' ? 'Halftone' : effectDef(k).label)).join(' + ') : ''}
+            onEffects={() => { finishText(); setFxOpen(true) }}
             say={say}
           />
         )}
@@ -1780,21 +1973,82 @@ export default function CanvasStudio({ id, onClose }: Props) {
               Rotate
             </button>
           )}
-          <select className="input btn-like" value={String(doc.aspect)} onChange={(e) => { snapshot(); canvasStore.update(id, { aspect: Number(e.target.value) }) }}>
-            {ASPECTS.map((a) => (
-              <option key={a.label} value={String(a.value)}>{a.label}</option>
-            ))}
-          </select>
+          {isSheetValue(bgVal) && isContainedBackground(bgVal) && (
+            <button
+              className={'btn small' + (doc.bgFit === 'fill' ? ' active' : '')}
+              onClick={() => { snapshot(); canvasStore.update(id, { bgFit: doc.bgFit === 'fill' ? undefined : 'fill' }) }}
+              title={doc.bgFit === 'fill' ? 'The background is enlarged to cover the whole canvas. Click to show the whole sheet inside it again.' : 'The whole sheet is shown inside the canvas. Click to enlarge it so it covers the canvas edge to edge.'}
+            >
+              {doc.bgFit === 'fill' ? 'Background fills canvas' : 'Fill canvas with background'}
+            </button>
+          )}
           <select
             className="input btn-like"
-            title="Export resolution"
-            value={String(exportScale)}
-            onChange={(e) => setExportScale(Number(e.target.value))}
+            title="Canvas size"
+            aria-label="Canvas size"
+            value={sizeKey}
+            onChange={(e) => {
+              const v = e.target.value
+              if (v === 'custom') {
+                setCustomSize(true)
+                if (!doc.size) setSize({ w: 8, h: Math.round((8 / doc.aspect) * 100) / 100, unit: 'in' })
+                return
+              }
+              const pre = SIZE_PRESETS.find((x) => x.key === v)
+              if (!pre) return
+              setCustomSize(false)
+              if (pre.size) setSize(pre.size)
+              else { snapshot(); setExportPick(null); canvasStore.update(id, { aspect: pre.aspect!, size: undefined }) }
+            }}
           >
-            {[1, 2, 3].map((k) => (
-              <option key={k} value={String(k)} title={`${2000 * k} × ${Math.round((2000 * k) / doc.aspect)} px`}>
-                {2000 * k} px
-              </option>
+            {SIZE_GROUPS.map((g) => (
+              <optgroup key={g.label} label={g.label}>
+                {g.items.map((it) => (
+                  <option key={it.key} value={it.key}>{it.label}</option>
+                ))}
+              </optgroup>
+            ))}
+            <optgroup label="Your own">
+              <option value="custom">{doc.size && sizeKey === 'custom' ? `Custom · ${doc.size.w} × ${doc.size.h} ${doc.size.unit}` : 'Custom size…'}</option>
+            </optgroup>
+          </select>
+          {doc.size && (customSize || sizeKey === 'custom') && (
+            <div className="size-fields">
+              <SizeField label="Width" value={doc.size.w} max={SIZE_LIMIT[doc.size.unit]} onChange={(w) => setSize({ ...doc.size!, w })} />
+              <span className="faint">×</span>
+              <SizeField label="Height" value={doc.size.h} max={SIZE_LIMIT[doc.size.unit]} onChange={(h) => setSize({ ...doc.size!, h })} />
+              <select
+                className="input"
+                aria-label="Units"
+                value={doc.size.unit}
+                onChange={(e) => {
+                  // the same sheet in the new unit, not the same numbers
+                  const to = e.target.value as CanvasSize['unit']
+                  const inch = (n: number) => (doc.size!.unit === 'cm' ? n / 2.54 : doc.size!.unit === 'px' ? n / 300 : n)
+                  const out = (n: number) => (to === 'cm' ? Math.round(n * 2.54 * 100) / 100 : to === 'px' ? Math.round(n * 300) : Math.round(n * 100) / 100)
+                  setSize({ w: out(inch(doc.size!.w)), h: out(inch(doc.size!.h)), unit: to })
+                }}
+              >
+                <option value="in">in</option>
+                <option value="cm">cm</option>
+                <option value="px">px</option>
+              </select>
+            </div>
+          )}
+          {doc.size && (
+            <button className="btn small" onClick={() => setSize({ ...doc.size!, w: doc.size!.h, h: doc.size!.w })} title="Swap the width and height">
+              {doc.size.w >= doc.size.h ? 'Turn to portrait' : 'Turn to landscape'}
+            </button>
+          )}
+          <select
+            className="input btn-like"
+            title="The size the canvas is downloaded at"
+            aria-label="Download size"
+            value={String(Math.min(exportPick ?? exportSet.preferred, exportSet.choices.length - 1))}
+            onChange={(e) => setExportPick(Number(e.target.value))}
+          >
+            {exportSet.choices.map((c, i) => (
+              <option key={i} value={String(i)} title={c.title}>{c.label}</option>
             ))}
           </select>
           <button className="btn small" onClick={saveToEdits} disabled={!!busy || !doc.pieces.length}>Save to Edits</button>
@@ -1831,12 +2085,12 @@ export default function CanvasStudio({ id, onClose }: Props) {
               </label>
             )}
             {one?.text && !one.locked && (
-              <button className="btn small" onClick={() => editText(one)}>Edit text</button>
+              <button className="btn small" onClick={() => void editText(one)}>Edit text</button>
             )}
             {one?.shape && !one.locked && (
               <button className="btn small" onClick={() => editShape(one)}>Edit shape</button>
             )}
-            <button className={'btn small' + (selPieces.some((p) => hasFx(p.fx)) ? ' active' : '')} onClick={() => setFxOpen(true)} title="Halftone, riso, CMYK, duotone and the other print effects, on every selected layer">
+            <button className={'btn small' + (selPieces.some((p) => hasFx(p.fx)) ? ' active' : '')} onClick={() => void openFx()} title="Halftone, riso, CMYK, duotone and the other print effects, on every selected layer">
               {selPieces.length > 1 ? `Effects on ${selPieces.length} layers` : 'Effects'}
             </button>
             {one && !one.locked && (
@@ -1915,6 +2169,7 @@ export default function CanvasStudio({ id, onClose }: Props) {
         )}
         </>)}
       </div>
+      </EyedropContext.Provider>
 
       {erasing && (
         <MaskTool
@@ -1940,6 +2195,11 @@ export default function CanvasStudio({ id, onClose }: Props) {
           rotate={doc.bgRotate || 0}
           onRotate={(deg) => canvasStore.update(id, { bgRotate: deg })}
           onColor={(hex) => canvasStore.update(id, { background: hex, bgRotate: 0 })}
+          onEyedrop={async () => {
+            setBgPicker(false)
+            const hex = await pickColor()
+            if (hex) { snapshot(); canvasStore.update(id, { background: hex, bgRotate: 0 }) }
+          }}
           onPick={(v) => { snapshot(); canvasStore.update(id, { background: v === 'none' ? '#f3f1e8' : v, bgRotate: 0 }) }}
           onClose={() => setBgPicker(false)}
         />
@@ -1957,6 +2217,32 @@ export default function CanvasStudio({ id, onClose }: Props) {
       )}
       {toast && <div className="toast">{toast}</div>}
     </div>
+  )
+}
+
+// A number box that only commits a usable value, so a half-typed size does not reshape the canvas
+function SizeField({ label, value, max, onChange }: { label: string; value: number; max: number; onChange: (n: number) => void }) {
+  const [text, setText] = useState(String(value))
+  useEffect(() => setText(String(value)), [value])
+  const commit = () => {
+    const n = Number(text)
+    if (n > 0 && n <= max) { if (n !== value) onChange(n) } else setText(String(value))
+  }
+  return (
+    <input
+      className="input"
+      type="number"
+      inputMode="decimal"
+      min={0}
+      max={max}
+      step="any"
+      aria-label={label}
+      title={label}
+      value={text}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => { if (e.key === 'Enter') { commit(); (e.target as HTMLInputElement).blur() } }}
+    />
   )
 }
 

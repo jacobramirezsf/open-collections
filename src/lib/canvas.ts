@@ -72,12 +72,17 @@ export function pieceSize(p: Pick<CanvasPiece, 'scale' | 'w' | 'h' | 'stretch'>)
   return { w, h: ((w * p.h) / p.w) * (p.stretch ?? 1) }
 }
 
+// an exact canvas size: physical for print, or pixels for a screen
+export interface CanvasSize { w: number; h: number; unit: 'in' | 'cm' | 'px' }
+
 export interface CanvasDoc {
   id: string
   name: string
   aspect: number // width / height
   background: string // css colour, 'transparent', 'img:<sheet>' or 'garment:<piece>/<colour>'
   bgRotate?: number // 0/90/180/270, for sheets
+  bgFit?: 'fit' | 'fill' // cut-out sheets and garments: shown whole inside the canvas, or enlarged to cover it
+  size?: CanvasSize // an exact size, when one was chosen; `aspect` always matches it
   pieces: CanvasPiece[]
   thumb?: string // a small picture of the canvas, for lists of canvases
   createdAt: number
